@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -663,6 +664,68 @@ func TestRowsCloseCancelsTheQuery(t *testing.T) {
 			assert.Equal(t, status, queryFailed.StatusCode)
 		})
 	}
+}
+
+// A query that fails after its first row must fail Close, and so QueryRow, also
+// when the driver has already read the failed page ahead.
+func TestQueryRowReportsAFailedFinalPage(t *testing.T) {
+	t.Parallel()
+	fc := newFakeCoordinator(t)
+	fc.respond(statementPage(), resultPage([][]any{{1}}), failedPage())
+	db := fc.open(t, "")
+
+	rows, err := db.Query("SELECT 1")
+	require.NoError(t, err)
+	// Let the driver read the failed page before the rows are closed.
+	time.Sleep(100 * time.Millisecond)
+	require.True(t, rows.Next())
+	var value int
+	require.NoError(t, rows.Scan(&value))
+	assert.Error(t, rows.Close())
+}
+
+// finishedNoRows is a final page that reports the query as finished.
+func finishedNoRows(baseURL string) *queryResponse {
+	resp := noRows(baseURL)
+	resp.Stats.State = "FINISHED"
+	return resp
+}
+
+// Rows of a spooled query whose last page the driver has read need no cancel,
+// also when the caller stops reading early.
+func TestRowsCloseOfAFinishedSpooledQuerySendsNoCancel(t *testing.T) {
+	t.Parallel()
+	// The first page carries a nextUri, so only the end of the query stops
+	// Close from sending a DELETE.
+	sc := newScriptedCoordinator(t, scriptedQuery{id: "q1", pages: []scriptedPage{
+		{body: spooledRows(reuseInlineRows(t, 0, 1), reuseInlineRows(t, 1, 2))},
+		{body: finishedNoRows},
+	}})
+	db := sc.open(t, "")
+	updater := &recordingProgressUpdater{}
+	rows, err := db.Query("SELECT v",
+		sql.Named(trinoProgressCallbackParam, updater),
+		sql.Named(trinoProgressCallbackPeriodParam, time.Minute))
+	require.NoError(t, err)
+	require.True(t, rows.Next())
+	// The progress update of the final page comes after the polling goroutine
+	// has seen the end of the query.
+	require.Eventually(t, func() bool {
+		return slices.Contains(updater.reportedStates(), "FINISHED")
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, rows.Close())
+	assert.Empty(t, deleteRequests(sc))
+}
+
+// deleteRequests returns the paths of the DELETE requests sc received.
+func deleteRequests(sc *scriptedCoordinator) []string {
+	var paths []string
+	for _, r := range sc.capturedRequests() {
+		if r.method == http.MethodDelete {
+			paths = append(paths, r.path)
+		}
+	}
+	return paths
 }
 
 // cancelQuery closes rows while the query has two pages left, answers every
