@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -663,6 +664,122 @@ func TestRowsCloseCancelsTheQuery(t *testing.T) {
 			assert.Equal(t, status, queryFailed.StatusCode)
 		})
 	}
+}
+
+// QueryRow closes its rows after the first row, usually while the last page
+// is still on its way. Close reads that page instead of cancelling a query
+// that is about to end: Trino 372 answers such a cancel with 500.
+func TestQueryRowWaitsForASlowLastPage(t *testing.T) {
+	t.Parallel()
+	fc := newFakeCoordinator(t)
+	fc.respond(statementPage(), resultPage([][]any{{1}}), finalPage())
+	fc.onPage(func(index int, r *http.Request) {
+		if index == 2 {
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
+	fc.onRequest(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodDelete {
+			return false
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	})
+	db := fc.open(t, "")
+
+	var value int
+	require.NoError(t, db.QueryRow("SELECT 1").Scan(&value))
+	assert.Equal(t, 1, value)
+}
+
+// A query that fails after its first row must fail Close, and so QueryRow,
+// whether or not the driver has already read the failed page ahead.
+func TestQueryRowReportsAFailedFinalPage(t *testing.T) {
+	t.Parallel()
+	for _, delay := range []time.Duration{0, 100 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			t.Parallel()
+			fc := newFakeCoordinator(t)
+			fc.respond(statementPage(), resultPage([][]any{{1}}), failedPage())
+			db := fc.open(t, "")
+
+			rows, err := db.Query("SELECT 1")
+			require.NoError(t, err)
+			time.Sleep(delay)
+			require.True(t, rows.Next())
+			var value int
+			require.NoError(t, rows.Scan(&value))
+			assert.Error(t, rows.Close())
+		})
+	}
+	fc := newFakeCoordinator(t)
+	fc.respond(statementPage(), resultPage([][]any{{1}}), failedPage())
+	var value int
+	assert.Error(t, fc.open(t, "").QueryRow("SELECT 1").Scan(&value))
+}
+
+// finishedNoRows is a final page that reports the query as finished.
+func finishedNoRows(baseURL string) *queryResponse {
+	resp := noRows(baseURL)
+	resp.Stats.State = "FINISHED"
+	return resp
+}
+
+// Rows of a query whose last page the driver has read need no cancel, also
+// when the caller stops reading early.
+func TestRowsCloseOfAFinishedQuerySendsNoCancel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		pages []scriptedPage
+		// waitForEnd makes the test wait for the progress update of the final
+		// page, which comes after the polling goroutine has seen the end of the
+		// query.
+		waitForEnd bool
+	}{
+		{name: "direct", pages: []scriptedPage{{body: intRows(1, 2)}}},
+		{
+			name: "spooled",
+			// The first page carries a nextUri, so only the end of the query
+			// stops Close from sending a DELETE.
+			pages:      []scriptedPage{{body: spooledRows(reuseInlineRows(t, 0, 1), reuseInlineRows(t, 1, 2))}, {body: finishedNoRows}},
+			waitForEnd: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := newScriptedCoordinator(t, scriptedQuery{id: "q1", pages: tc.pages})
+			db := sc.open(t, "")
+			var args []any
+			updater := &recordingProgressUpdater{}
+			if tc.waitForEnd {
+				args = append(args,
+					sql.Named(trinoProgressCallbackParam, updater),
+					sql.Named(trinoProgressCallbackPeriodParam, time.Minute))
+			}
+			rows, err := db.Query("SELECT v", args...)
+			require.NoError(t, err)
+			require.True(t, rows.Next())
+			if tc.waitForEnd {
+				require.Eventually(t, func() bool {
+					return slices.Contains(updater.reportedStates(), "FINISHED")
+				}, 5*time.Second, 5*time.Millisecond)
+			}
+			require.NoError(t, rows.Close())
+			assert.Empty(t, deleteRequests(sc))
+		})
+	}
+}
+
+// deleteRequests returns the paths of the DELETE requests sc received.
+func deleteRequests(sc *scriptedCoordinator) []string {
+	var paths []string
+	for _, r := range sc.capturedRequests() {
+		if r.method == http.MethodDelete {
+			paths = append(paths, r.path)
+		}
+	}
+	return paths
 }
 
 // cancelQuery closes rows while the query has two pages left, answers every
