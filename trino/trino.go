@@ -3915,28 +3915,28 @@ const maxLZ4Ratio = 255
 // 128 KiB and takes at least 4 bytes, a 3-byte header and one RLE byte.
 const maxZstdRatio = 128 << 10 / 4
 
+// sharedZstdDecoder is safe for concurrent DecodeAll calls and spawns no
+// background goroutines. WithDecoderConcurrency(0) scales to GOMAXPROCS so
+// sharing one decoder across all queries does not cap decoding at 4 cores.
+// Without the cap limit, DecodeAll sizes its buffer from the frame header
+// rather than from the declared uncompressed size, so a frame without a
+// content size could grow past uncompressedSize.
+var sharedZstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecodeAllCapLimit(true))
+})
+
 func decompressSegment(data []byte, encoding string, metadata segmentMetadata) ([]byte, error) {
 	if metadata.uncompressedSize == 0 {
 		return data, nil
 	}
 
 	var decompressedData []byte
+	var err error
 	switch encoding {
 	case "json+zstd":
-		if metadata.uncompressedSize > maxZstdRatio*int64(len(data)) {
-			return nil, fmt.Errorf("uncompressed size %d is not possible for a %d-byte zstd segment at rowOffset %d", metadata.uncompressedSize, len(data), metadata.rowOffset)
-		}
-		// Without the cap limit, DecodeAll sizes its buffer from the frame
-		// header rather than from the declared uncompressed size.
-		zstdDecoder, err := zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
+		decompressedData, err = decompressZstd(data, metadata)
 		if err != nil {
-			return nil, fmt.Errorf("error creating zstd reader: %w", err)
-		}
-		defer zstdDecoder.Close()
-		dst := make([]byte, 0, metadata.uncompressedSize)
-		decompressedData, err = zstdDecoder.DecodeAll(data, dst)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decompress zstd segment at rowOffset %d: %v", metadata.rowOffset, err)
+			return nil, err
 		}
 	case "json+lz4":
 		if metadata.uncompressedSize > maxLZ4Ratio*int64(len(data)) {
@@ -3959,6 +3959,31 @@ func decompressSegment(data []byte, encoding string, metadata segmentMetadata) (
 	}
 
 	return decompressedData, nil
+}
+
+func decompressZstd(data []byte, metadata segmentMetadata) ([]byte, error) {
+	if metadata.uncompressedSize > maxZstdRatio*int64(len(data)) {
+		return nil, fmt.Errorf("uncompressed size %d is not possible for a %d-byte zstd segment at rowOffset %d", metadata.uncompressedSize, len(data), metadata.rowOffset)
+	}
+	// Validate the frame header without allocating a destination buffer.
+	var header zstd.Header
+	if err := header.Decode(data); err != nil {
+		return nil, fmt.Errorf("failed to decompress zstd segment at rowOffset %d: %w", metadata.rowOffset, err)
+	}
+	if !header.Skippable && header.HasFCS && header.FrameContentSize > uint64(metadata.uncompressedSize) {
+		return nil, fmt.Errorf("failed to decompress zstd segment at rowOffset %d: %w", metadata.rowOffset, zstd.ErrDecoderSizeExceeded)
+	}
+
+	zstdDecoder, err := sharedZstdDecoder()
+	if err != nil {
+		return nil, fmt.Errorf("error creating zstd reader: %w", err)
+	}
+	dst := make([]byte, 0, metadata.uncompressedSize)
+	decompressed, err := zstdDecoder.DecodeAll(data, dst)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress zstd segment at rowOffset %d: %w", metadata.rowOffset, err)
+	}
+	return decompressed, nil
 }
 
 type queryColumn struct {

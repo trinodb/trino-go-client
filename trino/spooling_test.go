@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -651,21 +652,50 @@ func TestSpoolingProtocolSegmentErrorHandling(t *testing.T) {
 	}
 }
 
-// A frame header can declare more content than the segment metadata, which
-// must not size the decompression buffer. This one declares 4 GiB for a
-// 17-byte segment; the buffer is never written, so only the allocation
-// statistics show it.
-func TestDecompressSegmentIgnoresZstdFrameContentSize(t *testing.T) {
-	data := mustDecodeBase64("KLUv/cAAAAAAAAEAAAABAAA=")
-	metadata := segmentMetadata{segmentSize: int64(len(data)), uncompressedSize: 17}
+func TestDecompressZstdValidatesHeaderBeforeAllocating(t *testing.T) {
+	t.Run("invalid 4KiB payload declaring 64MiB does not preallocate", func(t *testing.T) {
+		data := bytes.Repeat([]byte{0xff}, 4<<10)
+		metadata := segmentMetadata{segmentSize: int64(len(data)), uncompressedSize: 64 << 20}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, err := decompressSegment(data, "json+zstd", metadata)
-	runtime.ReadMemStats(&after)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := decompressSegment(data, "json+zstd", metadata)
+		runtime.ReadMemStats(&after)
 
-	require.ErrorContains(t, err, "failed to decompress zstd segment at rowOffset 0")
-	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<30), "the frame header must not size the buffer")
+		require.ErrorContains(t, err, "failed to decompress zstd segment at rowOffset 0")
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+	})
+
+	t.Run("frame content size exceeding uncompressedSize is rejected before allocating", func(t *testing.T) {
+		// Declares 4 GiB for a 17-byte segment.
+		data := mustDecodeBase64("KLUv/cAAAAAAAAEAAAABAAA=")
+		metadata := segmentMetadata{segmentSize: int64(len(data)), uncompressedSize: 17}
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := decompressSegment(data, "json+zstd", metadata)
+		runtime.ReadMemStats(&after)
+
+		require.ErrorContains(t, err, "failed to decompress zstd segment at rowOffset 0")
+		require.ErrorIs(t, err, zstd.ErrDecoderSizeExceeded)
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+	})
+
+	t.Run("legitimate non-SingleSegment streaming-encoded segment succeeds", func(t *testing.T) {
+		raw := []byte("[[1000],[10001]]")
+		var buf bytes.Buffer
+		enc, err := zstd.NewWriter(&buf)
+		require.NoError(t, err)
+		_, err = enc.Write(raw)
+		require.NoError(t, err)
+		require.NoError(t, enc.Close())
+
+		compressed := buf.Bytes()
+		metadata := segmentMetadata{segmentSize: int64(len(compressed)), uncompressedSize: int64(len(raw))}
+		got, err := decompressSegment(compressed, "json+zstd", metadata)
+		require.NoError(t, err)
+		assert.Equal(t, raw, got)
+	})
 }
 
 // TestSpoolingProtocolDecodeErrorNamesTheSegmentIndex checks that a segment
