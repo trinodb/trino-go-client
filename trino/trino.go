@@ -901,6 +901,42 @@ func redactURLError(input string, err error) error {
 	return fmt.Errorf("%s: malformed query string", uerr.Op)
 }
 
+const redactedURIPlaceholder = "<redacted>"
+
+// redactURI strips userinfo, query parameters and fragments from rawURI before
+// putting it in an error, so credentials and pre-signed URL signatures do not
+// end up in logs. It returns "<redacted>" when the URL does not parse or has an
+// opaque path (no "//").
+func redactURI(rawURI string) string {
+	if rawURI == "" || rawURI == redactedURIPlaceholder {
+		return rawURI
+	}
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Opaque != "" {
+		return redactedURIPlaceholder
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// redactRequestError clones and strips userinfo, query parameters and fragments
+// from err when it is a *url.Error, recursively following directly nested
+// *url.Error values, without mutating the original error.
+func redactRequestError(err error) error {
+	if urlErr, ok := err.(*url.Error); ok {
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: redactURI(urlErr.URL),
+			Err: redactRequestError(urlErr.Err),
+		}
+	}
+	return err
+}
+
 // quotedKey names a map key in an error. An extra_credentials entry written
 // with the wrong separator puts credential text into the key, so those keys
 // are not quoted.
@@ -2234,6 +2270,7 @@ func roundTrip(ctx context.Context, client *http.Client, req *http.Request, limi
 			wait := delay
 			resp, err := client.Do(req)
 			if err != nil {
+				err = redactRequestError(err)
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return nil, ctxErr
 				}
@@ -3274,7 +3311,8 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*exec
 
 // SegmentExpiredError reports a spooled segment download that failed after
 // the time the server said the segment may be removed from storage, which
-// happens when the rows are read too slowly. Err is the download error.
+// happens when the rows are read too slowly. URI is redacted to omit userinfo,
+// query parameters and fragments. Err is the download error.
 type SegmentExpiredError struct {
 	URI       string
 	ExpiresAt time.Time
@@ -3315,7 +3353,8 @@ func (sf *SegmentFetcher) roundTrip(req *http.Request) (*http.Response, error) {
 func (sf *SegmentFetcher) fetchSegment() ([]byte, error) {
 	req, err := http.NewRequestWithContext(sf.ctx, "GET", sf.spooledMetadata.uri, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to fetch spooled segment at index %d: %w",
+			sf.spooledMetadata.segmentIndex, redactURLError(sf.spooledMetadata.uri, err))
 	}
 	// The acknowledgment copies these headers, so it carries the User-Agent too.
 	req.Header.Set(userAgentHeader, userAgent)
@@ -3328,10 +3367,11 @@ func (sf *SegmentFetcher) fetchSegment() ([]byte, error) {
 
 	resp, err := sf.roundTrip(req)
 	if err != nil {
+		redactedURI := redactURI(sf.spooledMetadata.uri)
 		if sf.expired() {
-			return nil, &SegmentExpiredError{URI: sf.spooledMetadata.uri, ExpiresAt: sf.spooledMetadata.expiresAt, Err: err}
+			return nil, &SegmentExpiredError{URI: redactedURI, ExpiresAt: sf.spooledMetadata.expiresAt, Err: err}
 		}
-		return nil, fmt.Errorf("error fetching segment from uri '%s': %w", sf.spooledMetadata.uri, err)
+		return nil, fmt.Errorf("error fetching segment from uri '%s': %w", redactedURI, err)
 	}
 
 	// Read one byte past the declared size, so a longer body is detected

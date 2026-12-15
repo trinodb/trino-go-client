@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -290,13 +291,16 @@ func TestSpoolingProtocolExpiredSegment(t *testing.T) {
 		{name: "malformed but served", expiresAt: "yesterday", status: http.StatusOK},
 	}
 
+	const presignedQuery = "?X-Amz-Signature=S3cretSig&X-Amz-Security-Token=S3cretTok#frag"
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fc := newFakeCoordinator(t)
-			fc.respond(statementPage(), spooledPage("json",
+			segment := withField(
 				spooledSegment("seg", map[string]any{"segmentSize": 8, "rowOffset": 0, "rowsCount": 1, "expiresAt": tc.expiresAt}),
-			))
+				"uri", fc.url()+"/v1/spooled/download/seg"+presignedQuery,
+			)
+			fc.respond(statementPage(), spooledPage("json", segment))
 			fc.handleSegment("seg", func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte("[[1000]]"))
@@ -315,6 +319,9 @@ func TestSpoolingProtocolExpiredSegment(t *testing.T) {
 			var queryFailed *ErrQueryFailed
 			require.ErrorAs(t, rows.Err(), &queryFailed)
 			assert.Equal(t, http.StatusNotFound, queryFailed.StatusCode)
+			for _, secret := range []string{"S3cretSig", "S3cretTok", "frag"} {
+				assert.NotContains(t, rows.Err().Error(), secret)
+			}
 			var segmentExpired *SegmentExpiredError
 			if !tc.wantExpired {
 				assert.False(t, errors.As(rows.Err(), &segmentExpired), "unexpected %v", rows.Err())
@@ -322,6 +329,7 @@ func TestSpoolingProtocolExpiredSegment(t *testing.T) {
 				return
 			}
 			require.ErrorAs(t, rows.Err(), &segmentExpired)
+			assert.Equal(t, fc.url()+"/v1/spooled/download/seg", segmentExpired.URI)
 			assert.True(t, expired.Equal(segmentExpired.ExpiresAt), "expires at %v, want %v", segmentExpired.ExpiresAt, expired)
 			assert.ErrorContains(t, rows.Err(), "expired at 2020-07-01T12:30:15+02:00")
 		})
@@ -1572,4 +1580,93 @@ func TestSpoolingProtocolRejectsSpooledDataWithoutColumns(t *testing.T) {
 		require.NoError(t, rows.Close())
 	}
 	require.ErrorContains(t, err, "spooled data without columns")
+}
+
+func TestSpooledSegmentErrorsRedactPresignedQueryParameters(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sigSecret   = "S3cretAmzSignatureValue"
+		tokenSecret = "S3cretAmzSessionToken"
+		presignedQ  = "?X-Amz-Signature=" + sigSecret + "&X-Amz-Security-Token=" + tokenSecret
+	)
+
+	t.Run("redirect network error redacts storage URL while preserving cause", func(t *testing.T) {
+		t.Parallel()
+		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			closeConnection(t, w)
+		}))
+		t.Cleanup(storage.Close)
+
+		fc := newFakeCoordinator(t)
+		fc.respond(statementPage(), spooledPage("json",
+			spooledSegment("seg", map[string]any{"segmentSize": 8, "rowOffset": 0, "rowsCount": 1}),
+		))
+		fc.handleSegment("seg", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, storage.URL+"/bucket/seg"+presignedQ+"#frag", http.StatusFound)
+		})
+		db := fc.open(t, "?request_retry_max_attempts=1")
+
+		rows, err := db.Query("SELECT 1")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rows.Close() })
+		_ = collectInts(t, rows)
+		require.Error(t, rows.Err())
+		assert.ErrorIs(t, rows.Err(), io.EOF)
+		assert.Contains(t, rows.Err().Error(), storage.URL+"/bucket/seg")
+		for _, secret := range []string{sigSecret, tokenSecret, "frag"} {
+			assert.NotContains(t, rows.Err().Error(), secret)
+		}
+	})
+
+	t.Run("malformed segment URI does not leak credentials", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			uri     string
+			wantErr string
+			secrets []string
+		}{
+			{
+				name:    "slash in password",
+				uri:     "https://user:S3cr/tPass@storage.example/seg",
+				wantErr: "failed to fetch spooled segment at index 2: parse: malformed URL",
+				secrets: []string{"S3cr", "tPass"},
+			},
+			{
+				name:    "hash in password",
+				uri:     "https://svc:S3cr#tTail@storage.example/seg",
+				wantErr: "failed to fetch spooled segment at index 2: parse: malformed URL",
+				secrets: []string{"S3cr", "tTail"},
+			},
+			{
+				name:    "control char in query",
+				uri:     "https://storage.example/seg?X-Amz-Signature=" + sigSecret + "\x7f",
+				wantErr: "failed to fetch spooled segment at index 2: parse: malformed query string",
+				secrets: []string{sigSecret},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				sf := &SegmentFetcher{
+					ctx:             context.Background(),
+					spooledMetadata: spooledMetadata{segmentIndex: 2, uri: tc.uri},
+				}
+				_, err := sf.fetchSegment()
+				require.ErrorContains(t, err, tc.wantErr)
+				for _, secret := range tc.secrets {
+					assert.NotContains(t, err.Error(), secret)
+				}
+			})
+		}
+	})
+
+	t.Run("redactURI strips userinfo, query, bare question mark, fragment and opaque URLs", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, "https://storage.example/bucket/seg", redactURI("https://SecretApiToken@storage.example/bucket/seg"+presignedQ+"#frag"))
+		assert.Equal(t, "https://storage.example/bucket/seg", redactURI("https://storage.example/bucket/seg?"))
+		assert.Equal(t, redactedURIPlaceholder, redactURI("https:SecretToken@storage.example/seg?sig="+sigSecret))
+		assert.Equal(t, redactedURIPlaceholder, redactURI("://malformed"))
+	})
 }
