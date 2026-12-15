@@ -1268,6 +1268,7 @@ func TestParseDSNRejectsUnencodedSemicolon(t *testing.T) {
 	} {
 		_, err := ParseDSN("http://user@localhost:8080?" + query)
 		assert.ErrorContains(t, err, "';' as %3B", "query %q", query)
+		assert.ErrorContains(t, err, "invalid semicolon separator in query", "query %q", query)
 	}
 }
 
@@ -1381,6 +1382,9 @@ func TestConfigurationErrorsDoNotContainCredentials(t *testing.T) {
 	_, err := NewConnector(&Config{ServerURI: "https://alice:S3cretPassw0rd@coordinator.example:80a"})
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "S3cretPassw0rd")
+	_, err = (&Config{ServerURI: "https://alice:S3cretPassw0rd@coordinator.example:80a"}).FormatDSN()
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "S3cretPassw0rd")
 }
 
 func TestConfigurationErrorsKeepURLDetailWithoutCredentials(t *testing.T) {
@@ -1395,6 +1399,8 @@ func TestConfigurationErrorsKeepURLDetailWithoutCredentials(t *testing.T) {
 		assert.NotContains(t, err.Error(), "eyJDUMMYTOKEN", dsn)
 	}
 	_, err := NewConnector(&Config{ServerURI: "https://coordinator.example:80a"})
+	assert.ErrorContains(t, err, `invalid port ":80a" after host`)
+	_, err = (&Config{ServerURI: "https://coordinator.example:80a"}).FormatDSN()
 	assert.ErrorContains(t, err, `invalid port ":80a" after host`)
 }
 
@@ -1423,7 +1429,26 @@ func TestConfigurationErrorsDoNotQuoteCredentialFragments(t *testing.T) {
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "S3cr")
 	}
-	_, err := (&Config{ServerURI: "https://trino.example", ExtraCredentials: map[string]string{"token:S3cr": "x"}}).FormatDSN()
-	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "S3cr")
+	for _, conf := range []*Config{
+		{ServerURI: "https://alice:S3cr/tPassw0rd@trino.example:443"},
+		{ServerURI: "https://alice:Pa%zzss@trino.example:443"},
+		{ServerURI: "https://trino.example", ExtraCredentials: map[string]string{"token:S3cr": "x"}},
+	} {
+		_, err := conf.FormatDSN()
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "S3cr")
+		assert.NotContains(t, err.Error(), "%zz")
+	}
+	for _, dsn := range []string{
+		"https://trino.example?accessToken=S3cr%zz",
+		"https://trino.example?oauth2ClientSecret=S3cr%A",
+		"https://trino.example?bad%zzKey=value",
+	} {
+		_, err := ParseDSN(dsn)
+		require.Error(t, err, dsn)
+		assert.ErrorContains(t, err, "invalid URL escape", dsn)
+		assert.NotContains(t, err.Error(), "S3cr", dsn)
+		assert.NotContains(t, err.Error(), "%zz", dsn)
+		assert.NotContains(t, err.Error(), "%A", dsn)
+	}
 }
