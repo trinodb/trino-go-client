@@ -452,7 +452,7 @@ func ParseDSN(dsn string) (*Config, error) {
 	// session properties and other lists would silently end up empty.
 	query, err := url.ParseQuery(serverURL.RawQuery)
 	if err != nil {
-		return nil, fmt.Errorf("trino: invalid DSN query, URL-encode the values, for example ';' as %%3B: %w", err)
+		return nil, fmt.Errorf("trino: invalid DSN query, URL-encode the query keys and values, for example ';' as %%3B and '%%' as %%25: %w", redactQueryError(err))
 	}
 	config := &Config{}
 
@@ -937,6 +937,16 @@ func redactRequestError(err error) error {
 	return err
 }
 
+// redactQueryError keeps raw query fragments out of url.ParseQuery errors,
+// since query values can carry access tokens or client secrets.
+func redactQueryError(err error) error {
+	var escErr url.EscapeError
+	if errors.As(err, &escErr) {
+		return errors.New("invalid URL escape")
+	}
+	return err
+}
+
 // quotedKey names a map key in an error. An extra_credentials entry written
 // with the wrong separator puts credential text into the key, so those keys
 // are not quoted.
@@ -1054,7 +1064,7 @@ func (c *Config) FormatDSN() (string, error) {
 
 	serverURL, err := url.Parse(c.ServerURI)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("trino: invalid server URL: %w", redactURLError(c.ServerURI, err))
 	}
 	var sessionkv []string
 	if c.SessionProperties != nil {
