@@ -1,6 +1,7 @@
 package trino
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json/v2"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,6 +121,49 @@ func BenchmarkSegmentDecoding(b *testing.B) {
 		rows, err := decodeSegment(segment, "json", metadata, decoder)
 		require.NoError(b, err)
 		require.Len(b, rows, benchmarkSegmentRows)
+	}
+}
+
+// BenchmarkSegmentDecompressZstd measures zstd segment decompression across
+// small, typical TPC-H, and high-ratio segments.
+func BenchmarkSegmentDecompressZstd(b *testing.B) {
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = enc.Close() })
+
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "small_16B",
+			raw:  []byte("[[1000],[10001]]"),
+		},
+		{
+			name: "tpch_20k_rows",
+			raw:  []byte(benchmarkRows(benchmarkSegmentColumns, benchmarkSegmentRows)),
+		},
+		{
+			name: "high_ratio_2MiB",
+			raw:  bytes.Repeat([]byte("[[1],[2],[3],[4]]"), 130_000),
+		},
+	}
+
+	for _, tc := range cases {
+		compressed := enc.EncodeAll(tc.raw, nil)
+		metadata := segmentMetadata{
+			segmentSize:      int64(len(compressed)),
+			uncompressedSize: int64(len(tc.raw)),
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.raw)))
+			b.ReportAllocs()
+			for b.Loop() {
+				out, err := decompressSegment(compressed, "json+zstd", metadata)
+				require.NoError(b, err)
+				require.Len(b, out, len(tc.raw))
+			}
+		})
 	}
 }
 
