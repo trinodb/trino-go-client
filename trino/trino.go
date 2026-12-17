@@ -447,6 +447,9 @@ func ParseDSN(dsn string) (*Config, error) {
 	if serverURL.Scheme == "" || serverURL.Host == "" {
 		return nil, errors.New("trino: invalid DSN, expected scheme://host[:port]")
 	}
+	if hasUnescapedAtOutsideUserinfo(serverURL) {
+		return nil, fmt.Errorf("trino: invalid DSN: malformed URL; %s", malformedURLHint)
+	}
 
 	// Since Go 1.17, a pair with an unencoded ';' is dropped from the query, so
 	// session properties and other lists would silently end up empty.
@@ -682,6 +685,9 @@ func (c *Config) validate(serverURL *url.URL) error {
 	if serverURL.Scheme == "" || serverURL.Host == "" {
 		return errors.New("trino: client configuration error, ServerURI must have a scheme and a host")
 	}
+	if hasUnescapedAtOutsideUserinfo(serverURL) {
+		return fmt.Errorf("trino: client configuration error, ServerURI is malformed; %s", malformedURLHint)
+	}
 	if err := requireTLSForPassword(serverURL); err != nil {
 		return err
 	}
@@ -878,6 +884,41 @@ func validateProxyAddress(param, address string) error {
 	return fmt.Errorf("trino: %s must be host:port, got %q", param, address)
 }
 
+const malformedURLHint = "percent-encode '@' in the path, query parameter names and fragment as %40, and reserved characters in the user name and password"
+
+// hasUnescapedAtOutsideUserinfo reports whether u contains an unescaped '@' in
+// its path, a query parameter name or its fragment. An unescaped '/', '?' or
+// '#' anywhere in the user info (for example, "https://al/ice:secret@host",
+// "https://alice:12/secret@host" or "https://alice:12/s?ecret@host") can end
+// the host early while url.Parse still succeeds. Query parameter values are
+// ignored because values such as Kerberos principals may contain '@'.
+// RawPath and RawFragment are checked when set so a percent-encoded '%40' is
+// preserved even when another character (such as non-ASCII text) causes
+// EscapedPath or EscapedFragment to re-encode the value.
+func hasUnescapedAtOutsideUserinfo(u *url.URL) bool {
+	path := u.RawPath
+	if path == "" {
+		path = u.Path
+	}
+	if strings.Contains(path, "@") {
+		return true
+	}
+	fragment := u.RawFragment
+	if fragment == "" {
+		fragment = u.Fragment
+	}
+	if strings.Contains(fragment, "@") {
+		return true
+	}
+	for part := range strings.SplitSeq(u.RawQuery, "&") {
+		name, _, _ := strings.Cut(part, "=")
+		if strings.Contains(name, "@") {
+			return true
+		}
+	}
+	return false
+}
+
 // redactURLError keeps the password and the access token of a DSN out of a
 // url.Error, whose URL and inner message both quote parts of input: a '#', '/'
 // or '?' in a password ends the host early, and the rest of the password is
@@ -889,7 +930,7 @@ func redactURLError(input string, err error) error {
 		return err
 	}
 	if strings.Contains(input, "@") {
-		return fmt.Errorf("%s: malformed URL; percent-encode reserved characters in the user name and password", uerr.Op)
+		return fmt.Errorf("%s: malformed URL; %s", uerr.Op, malformedURLHint)
 	}
 	beforeQuery, _, hasQuery := strings.Cut(input, "?")
 	if !hasQuery {

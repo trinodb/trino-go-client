@@ -22,6 +22,9 @@ func TestParseDSNCatalogAndSchemaFromPath(t *testing.T) {
 		{name: "catalog and schema", dsn: "http://user@localhost:8080/tpch/sf1", catalog: "tpch", schema: "sf1"},
 		{name: "catalog and schema with trailing slash", dsn: "http://user@localhost:8080/tpch/sf1/", catalog: "tpch", schema: "sf1"},
 		{name: "escaped names", dsn: "http://user@localhost:8080/my%20catalog/my%20schema", catalog: "my catalog", schema: "my schema"},
+		{name: "escaped at sign", dsn: "http://user@localhost:8080/my%40catalog", catalog: "my@catalog"},
+		{name: "escaped at sign with non-ASCII", dsn: "http://user@localhost:8080/café%40catalog", catalog: "café@catalog"},
+		{name: "at sign in query value", dsn: "http://user@localhost:8080/tpch?source=alice@example", catalog: "tpch"},
 		{name: "parameters only", dsn: "http://user@localhost:8080/?catalog=tpch&schema=sf1", catalog: "tpch", schema: "sf1"},
 		{name: "catalog in path, schema parameter", dsn: "http://user@localhost:8080/tpch?schema=sf1", catalog: "tpch", schema: "sf1"},
 		{name: "schema parameter without catalog", dsn: "http://user@localhost:8080?schema=sf1", schema: "sf1"},
@@ -84,6 +87,11 @@ func TestParseDSNRejectsInvalidPath(t *testing.T) {
 			name:    "schema in path and parameter",
 			dsn:     "http://user@localhost:8080/tpch/sf1?schema=sf1",
 			wantErr: "trino: schema is set both in the DSN path and the schema parameter",
+		},
+		{
+			name:    "unescaped at sign",
+			dsn:     "https://trino.example/my@catalog",
+			wantErr: "trino: invalid DSN: malformed URL; percent-encode '@' in the path, query parameter names and fragment as %40, and reserved characters in the user name and password",
 		},
 	}
 	for _, tt := range tests {

@@ -87,8 +87,10 @@ a [JDBC URL](https://trino.io/docs/current/client/jdbc.html#connecting):
 segments, or with an empty catalog or schema such as `//sf1`, is an error. Set
 each of the catalog and schema either in the path or with the `catalog` and
 `schema` parameters, not both: `/tpch?schema=sf1` is valid, but
-`/tpch?catalog=tpch` is an error. The path is not a prefix for a server behind
-a reverse proxy; requests always go to `/v1/statement` on the host.
+`/tpch?catalog=tpch` is an error. Write a literal `@` in a catalog or schema
+segment as `%40` (Go's `url.PathEscape` leaves `@` unescaped). The path is not
+a prefix for a server behind a reverse proxy; requests always go to
+`/v1/statement` on the host.
 
 A password enables [HTTP Basic authentication](#http-basic-authentication)
 and requires HTTPS. The [parameters](#parameters) are case-sensitive. Values
