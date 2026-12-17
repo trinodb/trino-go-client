@@ -772,3 +772,21 @@ func TestOpenBrowserRejectsInvalidURLs(t *testing.T) {
 		assert.True(t, errors.Is(err, context.Canceled) || errors.As(err, &execErr), err)
 	})
 }
+
+func TestExternalAuthenticationRejectsHTTPRedirectServer(t *testing.T) {
+	t.Parallel()
+	fc := newFakeTLSCoordinator(t)
+	fc.respond(statementPage(), resultPage([][]any{{1}}))
+	auth := newFakeExternalAuth(fc, "token1")
+	auth.challenge = `Bearer x_redirect_server="http://insecure.example/oauth2/initiate/1", x_token_server="` + fc.url() + `/oauth2/token/1"`
+
+	redirects := &recordingRedirects{}
+	db := openExternalAuth(t, fc, &Config{RedirectHandler: redirects.handle})
+
+	_, err := db.Query("SELECT 1")
+	require.ErrorContains(t, err, "trino: invalid x_redirect_server: not an https URL")
+	assert.Zero(t, redirects.count(), "RedirectHandler must not be invoked for a non-HTTPS x_redirect_server")
+	polls, deletes := auth.counts()
+	assert.Zero(t, polls, "token polling must not start when x_redirect_server is rejected")
+	assert.Zero(t, deletes)
+}
