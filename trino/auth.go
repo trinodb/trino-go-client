@@ -174,6 +174,9 @@ func (a *externalAuthenticator) authenticate(ctx context.Context, client *http.C
 	if err := a.checkOrigin("x_token_server", challenge.tokenURL); err != nil {
 		return "", false, err
 	}
+	if challenge.redirectURL != nil && challenge.redirectURL.Scheme != "https" {
+		return "", false, errors.New("trino: invalid x_redirect_server: not an https URL")
+	}
 	select {
 	case a.lock <- struct{}{}:
 	case <-ctx.Done():
