@@ -1686,7 +1686,7 @@ func decodeMapHeader(name string, m map[string]string) ([]string, error) {
 			return nil, fmt.Errorf("trino: %s value is empty", name)
 		}
 		if !isASCII(value) {
-			return nil, fmt.Errorf("trino: %s value for key '%s' contains spaces or is not printable ASCII", name, key)
+			return nil, fmt.Errorf("trino: %s value for %s contains spaces or is not printable ASCII", name, quotedKey(name, key))
 		}
 		result = append(result, key+"="+url.QueryEscape(value))
 	}

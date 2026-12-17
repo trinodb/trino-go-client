@@ -739,7 +739,7 @@ func TestInvalidExtraCredentials(t *testing.T) {
 		{
 			name:        "unprintable value",
 			credentials: map[string]string{"unprintableValue": "😊"},
-			wantErr:     "trino: extra_credentials value for key 'unprintableValue' contains spaces or is not printable ASCII",
+			wantErr:     "trino: extra_credentials value for key contains spaces or is not printable ASCII",
 		},
 	}
 
@@ -760,6 +760,14 @@ func TestInvalidExtraCredentials(t *testing.T) {
 			assert.EqualError(t, err, tc.wantErr)
 		})
 	}
+	t.Run("semicolon splits credential tail into key", func(t *testing.T) {
+		db, err := sql.Open("trino", "http://foobar@localhost:8080?extra_credentials=token%3Afirst%3BDummyTail%3Ahas+space")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		err = db.Ping()
+		require.EqualError(t, err, "trino: extra_credentials value for key contains spaces or is not printable ASCII")
+	})
 }
 
 func TestInvalidHeaderKeys(t *testing.T) {
@@ -879,7 +887,7 @@ func TestInvalidResourceEstimates(t *testing.T) {
 		{
 			name:      "estimate with space",
 			estimates: map[string]string{"EXECUTION_TIME": "10 m"},
-			wantErr:   "trino: resourceEstimates value for key 'EXECUTION_TIME' contains spaces or is not printable ASCII",
+			wantErr:   `trino: resourceEstimates value for key "EXECUTION_TIME" contains spaces or is not printable ASCII`,
 		},
 	}
 
