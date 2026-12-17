@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -714,4 +715,60 @@ func TestExternalAuthenticationRejectsTokenServerResponses(t *testing.T) {
 			assert.NotContains(t, err.Error(), "secret")
 		})
 	}
+}
+
+func TestOpenBrowserRejectsInvalidURLs(t *testing.T) {
+	t.Parallel()
+	// Use a canceled context so a valid URL cannot launch a real browser.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("nil URL", func(t *testing.T) {
+		t.Parallel()
+		var err error
+		assert.NotPanics(t, func() {
+			err = OpenBrowser(canceledCtx, nil)
+		})
+		assert.ErrorContains(t, err, "redirect URL is nil")
+	})
+
+	invalidURLs := []struct {
+		name    string
+		u       *url.URL
+		wantErr string
+	}{
+		{name: "ftp scheme", u: &url.URL{Scheme: "ftp", Host: "example.com", Path: "/login"}, wantErr: "invalid redirect URL"},
+		{name: "file scheme", u: &url.URL{Scheme: "file", Path: "/etc/passwd"}, wantErr: "invalid redirect URL"},
+		{name: "javascript scheme", u: &url.URL{Scheme: "javascript", Opaque: "alert(1)"}, wantErr: "invalid redirect URL"},
+		{name: "ms-msdt scheme", u: &url.URL{Scheme: "ms-msdt", Path: "/id/PCWDiagnostic"}, wantErr: "invalid redirect URL"},
+		{name: "flag-like path", u: &url.URL{Path: "-a Calculator"}, wantErr: "invalid redirect URL"},
+		{name: "empty host", u: &url.URL{Scheme: "https"}, wantErr: "invalid redirect URL"},
+		{name: "port without hostname", u: &url.URL{Scheme: "https", Host: ":443"}, wantErr: "invalid redirect URL"},
+		{name: "opaque https URL", u: &url.URL{Scheme: "https", Host: "example.com", Opaque: "malicious"}, wantErr: "invalid redirect URL"},
+		{name: "newline in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: "a=1\nb=2"}, wantErr: "disallowed characters"},
+		{name: "carriage return in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: "a=1\rb=2"}, wantErr: "disallowed characters"},
+		{name: "nul byte in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: "a=1\x00b=2"}, wantErr: "disallowed characters"},
+		{name: "tab in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: "a=1\tb=2"}, wantErr: "disallowed characters"},
+		{name: "DEL byte in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: "a=1\x7fb=2"}, wantErr: "disallowed characters"},
+		{name: "space in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: "a=1 b=2"}, wantErr: "disallowed characters"},
+		{name: "double quote in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: `a="1"`}, wantErr: "disallowed characters"},
+		{name: "backslash in query", u: &url.URL{Scheme: "https", Host: "example.com", RawQuery: `a=\1`}, wantErr: "disallowed characters"},
+	}
+
+	for _, tc := range invalidURLs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := OpenBrowser(canceledCtx, tc.u)
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("valid https URL passes validation", func(t *testing.T) {
+		t.Parallel()
+		u, err := url.Parse("https://trino.example.com/oauth2/initiate/1?state=abc%20def")
+		require.NoError(t, err)
+		err = OpenBrowser(canceledCtx, u)
+		var execErr *exec.Error
+		assert.True(t, errors.Is(err, context.Canceled) || errors.As(err, &execErr), err)
+	})
 }
