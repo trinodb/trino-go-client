@@ -58,16 +58,32 @@ type TokenCache interface {
 	SetToken(token string)
 }
 
-// OpenBrowser is a RedirectHandler that opens redirectURL in the default browser.
+// OpenBrowser is a RedirectHandler that opens redirectURL in the default
+// browser. It returns an error unless redirectURL is an absolute http or
+// https URL.
 func OpenBrowser(ctx context.Context, redirectURL *url.URL) error {
+	if redirectURL == nil {
+		return errors.New("trino: opening a browser: redirect URL is nil")
+	}
+	scheme := strings.ToLower(redirectURL.Scheme)
+	if (scheme != "https" && scheme != "http") || redirectURL.Opaque != "" || redirectURL.Hostname() == "" {
+		return errors.New("trino: opening a browser: invalid redirect URL, expected an absolute http or https URL")
+	}
+	rawURL := redirectURL.String()
+	for i := 0; i < len(rawURL); i++ {
+		b := rawURL[i]
+		if b <= 0x20 || b == 0x7f || b == '"' || b == '\\' {
+			return errors.New("trino: opening a browser: redirect URL contains disallowed characters")
+		}
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.CommandContext(ctx, "open", redirectURL.String())
+		cmd = exec.CommandContext(ctx, "open", rawURL)
 	case "windows":
-		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", redirectURL.String())
+		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", rawURL)
 	default:
-		cmd = exec.CommandContext(ctx, "xdg-open", redirectURL.String())
+		cmd = exec.CommandContext(ctx, "xdg-open", rawURL)
 	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("trino: opening a browser: %w", err)
