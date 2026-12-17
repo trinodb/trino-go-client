@@ -170,6 +170,90 @@ func TestParseTimeReadsSignedYears(t *testing.T) {
 	}
 }
 
+func TestParseFastTimeMatchesTimeParse(t *testing.T) {
+	t.Parallel()
+	warsaw, err := time.LoadLocation("Europe/Warsaw")
+	require.NoError(t, err)
+	newYork, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	locations := []*time.Location{time.UTC, warsaw, newYork, time.FixedZone("", 5*3600+30*60)}
+
+	valid := []struct {
+		input  string
+		layout string
+	}{
+		{"0000-01-01", "2006-01-02"},
+		{"1992-01-01", "2006-01-02"},
+		{"2000-02-29", "2006-01-02"},
+		{"2024-02-29", "2006-01-02"},
+		{"9999-12-31", "2006-01-02"},
+		{"00:00:00", "15:04:05"},
+		{"12:34:56.7", "15:04:05.999999999"},
+		{"12:34:56.789", "15:04:05.999999999"},
+		{"23:59:59.123456789", "15:04:05.999999999"},
+		{"23:59:59.123456789012", "15:04:05.999999999"},
+		{"2026-10-07 12:34:56", "2006-01-02 15:04:05"},
+		{"2026-10-07 12:34:56.789", "2006-01-02 15:04:05.999999999"},
+		{"2026-10-07 12:34:56.123456789012", "2006-01-02 15:04:05.999999999"},
+		{"2024-03-31 02:30:00", "2006-01-02 15:04:05"}, // Warsaw DST gap
+		{"2024-10-27 02:30:00", "2006-01-02 15:04:05"}, // Warsaw DST fold
+	}
+	for _, loc := range locations {
+		for _, tc := range valid {
+			want, err := time.ParseInLocation(tc.layout, tc.input, loc)
+			require.NoError(t, err, "%s in %s", tc.input, loc)
+			got, ok := parseFastTime(tc.input, loc)
+			require.True(t, ok, "expected fast path for %q in %s", tc.input, loc)
+			assert.Equal(t, want, got, "%s in %s", tc.input, loc)
+		}
+	}
+
+	withZones := []struct {
+		input string
+		want  time.Time
+	}{
+		{"2026-10-07 12:34:56.789 UTC", time.Date(2026, 10, 7, 12, 34, 56, 789_000_000, time.UTC)},
+		{"2026-10-07 12:34:56 +03:00", time.Date(2026, 10, 7, 12, 34, 56, 0, time.FixedZone("", 3*3600))},
+		{"2026-10-07 12:34:56.5-07:30", time.Date(2026, 10, 7, 12, 34, 56, 500_000_000, time.FixedZone("", -(7*3600+30*60)))},
+		{"12:34:56.000+00:00", time.Date(0, 1, 1, 12, 34, 56, 0, time.FixedZone("", 0))},
+	}
+	for _, tc := range withZones {
+		got, ok := parseFastTime(tc.input, warsaw)
+		require.True(t, ok, "expected fast path for %q", tc.input)
+		assert.Equal(t, tc.want, got, tc.input)
+	}
+
+	invalid := []string{
+		"",
+		"2023-02-29",
+		"1900-02-29",
+		"2024-00-10",
+		"2024-13-10",
+		"2024-04-31",
+		"24:00:00",
+		"12:60:00",
+		"12:00:60",
+		"12:00:00.",
+		"12:00:00.123abc",
+		"2024-01-01T00:00:00",
+		"2024-01-01 00:00:00 ",
+		"2024-01-01 00:00:00 +25:00",
+		"2024-01-01 00:00:00 +00:99",
+		"2024-01-01 00:00:00 +01:00 extra",
+	}
+	for _, input := range invalid {
+		_, ok := parseFastTime(input, time.UTC)
+		assert.False(t, ok, "expected fast path to reject %q", input)
+		_, err := parseTime(input, time.UTC)
+		assert.Error(t, err, "expected parseTime to reject %q", input)
+	}
+
+	// Escaped JSON string in timeDecoder still decodes via JSON unmarshaling.
+	rows, err := decodeTestRows(t, []queryColumn{{Name: "d", Type: "date", TypeSignature: typeSignature{RawType: "date"}}}, time.UTC, `[["\u0032026-10-07"]]`)
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC), rows[0][0])
+}
+
 // decodeTestRows decodes page with the decoders of columns, whose type
 // arguments are the raw JSON the server sends.
 func decodeTestRows(t *testing.T, columns []queryColumn, location *time.Location, page string) ([]queryData, error) {

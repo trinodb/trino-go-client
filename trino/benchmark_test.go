@@ -122,6 +122,36 @@ func BenchmarkSegmentDecoding(b *testing.B) {
 	}
 }
 
+// BenchmarkTimeColumnDecoding measures decoding a segment made exclusively of
+// temporal columns (DATE, TIME, TIMESTAMP, TIMESTAMP WITH TIME ZONE).
+func BenchmarkTimeColumnDecoding(b *testing.B) {
+	timeCols := []benchmarkColumn{
+		{"d", "date", `{"rawType":"date","arguments":[]}`, func(int) string { return `"2026-10-07"` }},
+		{"t", "time(3)", `{"rawType":"time","arguments":[{"kind":"LONG","value":3}]}`, func(int) string { return `"12:34:56.789"` }},
+		{"ts", "timestamp(6)", `{"rawType":"timestamp","arguments":[{"kind":"LONG","value":6}]}`, func(int) string { return `"2026-10-07 12:34:56.789123"` }},
+		{"tstz_utc", "timestamp(3) with time zone", `{"rawType":"timestamp with time zone","arguments":[{"kind":"LONG","value":3}]}`, func(int) string { return `"2026-10-07 12:34:56.789 UTC"` }},
+		{"tstz_off", "timestamp(3) with time zone", `{"rawType":"timestamp with time zone","arguments":[{"kind":"LONG","value":3}]}`, func(int) string { return `"2026-10-07 12:34:56.789 +03:00"` }},
+	}
+	segment := []byte(benchmarkRows(timeCols, benchmarkSegmentRows))
+	columns := make([]queryColumn, len(timeCols))
+	for i, column := range timeCols {
+		columns[i] = queryColumn{Name: column.name, Type: column.dataType}
+		require.NoError(b, json.Unmarshal([]byte(column.signature), &columns[i].TypeSignature))
+		require.NoError(b, unmarshalArguments(&columns[i].TypeSignature))
+	}
+	decoder, err := newRowsDecoder(columns, time.UTC)
+	require.NoError(b, err)
+	metadata := segmentMetadata{segmentSize: int64(len(segment)), rowsCount: newOptionalInt64(benchmarkSegmentRows)}
+
+	b.SetBytes(int64(len(segment)))
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := decodeSegment(segment, "json", metadata, decoder)
+		require.NoError(b, err)
+		require.Len(b, rows, benchmarkSegmentRows)
+	}
+}
+
 func benchmarkPage() []byte {
 	var page strings.Builder
 	fmt.Fprintf(&page, `{"id":%q,"stats":{"state":"FINISHED"},"columns":[`, fakeQueryID)

@@ -281,8 +281,24 @@ type timeDecoder struct {
 }
 
 func (d timeDecoder) decode(dec *jsontext.Decoder) (any, error) {
-	value, err := readString(dec, "a date or time string")
+	raw, err := dec.ReadValue()
 	if err != nil {
+		return nil, err
+	}
+	if raw.Kind() != '"' {
+		return nil, unexpectedKind(raw.Kind(), "a date or time string")
+	}
+	// Parse unescaped JSON strings directly from the token slice to avoid
+	// allocating a temporary string for every date, time and timestamp value.
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		if t, ok := parseFastTime(inner, d.location); ok {
+			return t, nil
+		}
+		return parseTime(string(inner), d.location)
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
 		return nil, err
 	}
 	return parseTime(value, d.location)
@@ -482,11 +498,17 @@ func unexpectedKind(kind jsontext.Kind, expected string) error {
 // parseTime parses a Trino date, time or timestamp. Values that carry their
 // own zone keep it; the others are interpreted in location.
 func parseTime(value string, location *time.Location) (time.Time, error) {
+	if t, ok := parseFastTime(value, location); ok {
+		return t, nil
+	}
 	stamp, zone := cutZone(value)
 	if zone != "" {
 		var err error
 		if location, err = zoneLocation(zone); err != nil {
 			return time.Time{}, err
+		}
+		if t, ok := parseFastTime(stamp, location); ok {
+			return t, nil
 		}
 	}
 	year, rest, ok := cutSignedYear(stamp)
@@ -501,6 +523,151 @@ func parseTime(value string, location *time.Location) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("cannot parse %q: %w", value, err)
 	}
 	return time.Date(year, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), location), nil
+}
+
+// parseFastTime parses standard four-digit ASCII DATE, TIME, and TIMESTAMP
+// values (with optional fractional seconds and UTC or ±HH:MM offset) without
+// invoking time.ParseInLocation. Signed years, named zones other than UTC, and
+// malformed inputs return false so parseTime handles them with its exact
+// error messages.
+func parseFastTime[S ~string | ~[]byte](value S, location *time.Location) (time.Time, bool) {
+	n := len(value)
+	if n < 8 || !isDigit(value[0]) {
+		return time.Time{}, false
+	}
+	// DATE: YYYY-MM-DD
+	if n == 10 && value[4] == '-' && value[7] == '-' {
+		year, month, day, ok := parseFastDate(value)
+		if !ok {
+			return time.Time{}, false
+		}
+		return time.Date(year, month, day, 0, 0, 0, 0, location), true
+	}
+	// TIMESTAMP [WITH TIME ZONE]: YYYY-MM-DD HH:MM:SS[.f...][ zone|±HH:MM]
+	if n >= 19 && value[4] == '-' && value[7] == '-' && value[10] == ' ' {
+		year, month, day, ok := parseFastDate(value)
+		if !ok {
+			return time.Time{}, false
+		}
+		hour, min, sec, nsec, next, ok := parseFastClock(value, 11)
+		if !ok {
+			return time.Time{}, false
+		}
+		loc, ok := parseFastZoneSuffix(value, next, location)
+		if !ok {
+			return time.Time{}, false
+		}
+		return time.Date(year, month, day, hour, min, sec, nsec, loc), true
+	}
+	// TIME [WITH TIME ZONE]: HH:MM:SS[.f...][ zone|±HH:MM]
+	if value[2] == ':' {
+		hour, min, sec, nsec, next, ok := parseFastClock(value, 0)
+		if !ok {
+			return time.Time{}, false
+		}
+		loc, ok := parseFastZoneSuffix(value, next, location)
+		if !ok {
+			return time.Time{}, false
+		}
+		return time.Date(0, time.January, 1, hour, min, sec, nsec, loc), true
+	}
+	return time.Time{}, false
+}
+
+func parseFastDate[S ~string | ~[]byte](s S) (int, time.Month, int, bool) {
+	y1, ok1 := parse2Digits(s[0], s[1])
+	y2, ok2 := parse2Digits(s[2], s[3])
+	month, ok3 := parse2Digits(s[5], s[6])
+	day, ok4 := parse2Digits(s[8], s[9])
+	if !ok1 || !ok2 || !ok3 || !ok4 || month < 1 || month > 12 || day < 1 {
+		return 0, 0, 0, false
+	}
+	year := y1*100 + y2
+	if day > daysInMonth(year, month) {
+		return 0, 0, 0, false
+	}
+	return year, time.Month(month), day, true
+}
+
+func parseFastClock[S ~string | ~[]byte](s S, i int) (hour, min, sec, nsec, next int, ok bool) {
+	if i+8 > len(s) || s[i+2] != ':' || s[i+5] != ':' {
+		return 0, 0, 0, 0, 0, false
+	}
+	h, ok1 := parse2Digits(s[i], s[i+1])
+	m, ok2 := parse2Digits(s[i+3], s[i+4])
+	sc, ok3 := parse2Digits(s[i+6], s[i+7])
+	if !ok1 || !ok2 || !ok3 || h > 23 || m > 59 || sc > 59 {
+		return 0, 0, 0, 0, 0, false
+	}
+	i += 8
+	if i < len(s) && s[i] == '.' {
+		i++
+		start := i
+		scale := 100_000_000
+		for i < len(s) && isDigit(s[i]) {
+			if scale > 0 {
+				nsec += int(s[i]-'0') * scale
+				scale /= 10
+			}
+			i++
+		}
+		if i == start {
+			return 0, 0, 0, 0, 0, false
+		}
+	}
+	return h, m, sc, nsec, i, true
+}
+
+func parseFastZoneSuffix[S ~string | ~[]byte](s S, i int, fallback *time.Location) (*time.Location, bool) {
+	if i == len(s) {
+		return fallback, true
+	}
+	if s[i] == ' ' {
+		i++
+		if i == len(s) {
+			return nil, false
+		}
+	} else if s[i] != '+' && s[i] != '-' {
+		return nil, false
+	}
+	zone := s[i:]
+	if len(zone) == 3 && zone[0] == 'U' && zone[1] == 'T' && zone[2] == 'C' {
+		return time.UTC, true
+	}
+	if len(zone) == 6 && (zone[0] == '+' || zone[0] == '-') && zone[3] == ':' {
+		h, ok1 := parse2Digits(zone[1], zone[2])
+		m, ok2 := parse2Digits(zone[4], zone[5])
+		if !ok1 || !ok2 || h > 23 || m > 59 {
+			return nil, false
+		}
+		seconds := h*3600 + m*60
+		if zone[0] == '-' {
+			seconds = -seconds
+		}
+		return time.FixedZone("", seconds), true
+	}
+	return nil, false
+}
+
+func parse2Digits(a, b byte) (int, bool) {
+	if !isDigit(a) || !isDigit(b) {
+		return 0, false
+	}
+	return int(a-'0')*10 + int(b-'0'), true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 2:
+		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	default:
+		return 31
+	}
 }
 
 // cutZone splits a time or timestamp from its zone: an offset, like +03:00,
