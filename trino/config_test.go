@@ -1411,6 +1411,12 @@ func TestConfigurationErrorsDoNotQuoteCredentialFragments(t *testing.T) {
 	for _, dsn := range []string{
 		"https://alice:S3cr#tPassw0rd@trino.example:443?catalog=c",
 		"https://alice:S3cr/tPassw0rd@trino.example:443",
+		"https://alice:12/S3cret@trino.example",
+		"https://alice:12/S3cr/et/extra@trino.example",
+		"https://alice:12/S3cr#t@trino.example",
+		"https://alice:12/S3cr?et@trino.example",
+		"https://alice:12#S3cret@trino.example",
+		"https://al/ice:S3cret@trino.example",
 		"https://alice:S3cr?tPassw0rd@trino.example:443",
 		"https://alice:Pa%zzss@trino.example:443",
 		"https://trino.example?extra_credentials=token=S3cr:rest",
@@ -1423,6 +1429,10 @@ func TestConfigurationErrorsDoNotQuoteCredentialFragments(t *testing.T) {
 	}
 	for _, conf := range []*Config{
 		{ServerURI: "https://alice:S3cr/tPassw0rd@trino.example:443"},
+		{ServerURI: "https://alice:12/S3cret@trino.example"},
+		{ServerURI: "https://alice:12/S3cr#t@trino.example"},
+		{ServerURI: "https://alice:12/S3cr?et@trino.example"},
+		{ServerURI: "https://al/ice:S3cret@trino.example"},
 		{ServerURI: "https://trino.example", ExtraCredentials: map[string]string{"token=S3cr": "x"}},
 	} {
 		_, err := NewConnector(conf)
@@ -1431,6 +1441,10 @@ func TestConfigurationErrorsDoNotQuoteCredentialFragments(t *testing.T) {
 	}
 	for _, conf := range []*Config{
 		{ServerURI: "https://alice:S3cr/tPassw0rd@trino.example:443"},
+		{ServerURI: "https://alice:12/S3cret@trino.example"},
+		{ServerURI: "https://alice:12/S3cr#t@trino.example"},
+		{ServerURI: "https://alice:12/S3cr?et@trino.example"},
+		{ServerURI: "https://al/ice:S3cret@trino.example"},
 		{ServerURI: "https://alice:Pa%zzss@trino.example:443"},
 		{ServerURI: "https://trino.example", ExtraCredentials: map[string]string{"token:S3cr": "x"}},
 	} {
