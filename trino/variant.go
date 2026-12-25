@@ -479,7 +479,7 @@ func newVariantContainer(value []byte) variantContainer {
 }
 
 func (c variantContainer) offset(i int) int {
-	return int(readVariantUint(c.value[c.offsetStart+i*c.offsetSize:], c.offsetSize))
+	return readVariantOffset(c.value[c.offsetStart+i*c.offsetSize:], c.offsetSize)
 }
 
 // variantContainerCountSize returns how many bytes hold the element count of
@@ -496,8 +496,8 @@ func variantContainerCountSize(header byte) int {
 }
 
 // variantValueSize returns how many bytes the value starting at value[0]
-// takes, checking only that its header and, for an object or array, its
-// element layout fit in value.
+// takes, checking only that its header, a length it declares and, for an
+// object or array, its element layout fit in value.
 func variantValueSize(value []byte) (int, error) {
 	if len(value) == 0 {
 		return 0, errors.New("variant value is empty")
@@ -515,7 +515,11 @@ func variantValueSize(value []byte) (int, error) {
 		if len(value) < 5 {
 			return 0, errors.New("variant value is truncated")
 		}
-		return 5 + int(binary.LittleEndian.Uint32(value[1:])), nil
+		length := binary.LittleEndian.Uint32(value[1:])
+		if uint64(length) > uint64(len(value)-5) {
+			return 0, errors.New("variant value is truncated")
+		}
+		return 5 + int(length), nil
 	case variantBasicShortString:
 		return 1 + int(value[0]>>2), nil
 	}
@@ -533,7 +537,11 @@ func variantValueSize(value []byte) (int, error) {
 	if container.valuesStart > len(value) {
 		return 0, errors.New("variant value is truncated")
 	}
-	return container.valuesStart + container.offset(container.count), nil
+	valuesSize := container.offset(container.count)
+	if valuesSize > len(value)-container.valuesStart {
+		return 0, errors.New("variant value is truncated")
+	}
+	return container.valuesStart + valuesSize, nil
 }
 
 // variantValidator checks a variant value against its metadata. It keeps one
@@ -632,8 +640,8 @@ func (v *variantValidator) checkObjectFieldIDs(value []byte, container variantCo
 		v.generation = 1
 	}
 	for i := 0; i < container.count; i++ {
-		fieldID := int(readVariantUint(value[container.idsStart+i*container.idSize:], container.idSize))
-		if fieldID >= v.metadata.size {
+		fieldID := readVariantUint(value[container.idsStart+i*container.idSize:], container.idSize)
+		if uint64(fieldID) >= uint64(v.metadata.size) {
 			return fmt.Errorf("variant field ID %d is not in the metadata dictionary of %d keys", fieldID, v.metadata.size)
 		}
 		if v.seen[fieldID] == v.generation {
@@ -701,7 +709,7 @@ func parseVariantMetadata(metadata []byte) (variantMetadata, error) {
 	previous := 0
 	for id := 0; id <= result.size; id++ {
 		offset := result.offset(id)
-		if offset < previous || result.stringStart+offset > len(metadata) {
+		if offset < previous || offset > len(metadata)-result.stringStart {
 			return variantMetadata{}, fmt.Errorf("variant metadata has an invalid offset for key %d", id)
 		}
 		previous = offset
@@ -710,11 +718,17 @@ func parseVariantMetadata(metadata []byte) (variantMetadata, error) {
 }
 
 func (m variantMetadata) offset(id int) int {
-	return int(readVariantUint(m.bytes[1+(id+1)*m.offsetSize:], m.offsetSize))
+	return readVariantOffset(m.bytes[1+(id+1)*m.offsetSize:], m.offsetSize)
 }
 
 func (m variantMetadata) key(id int) string {
 	return string(m.bytes[m.stringStart+m.offset(id) : m.stringStart+m.offset(id+1)])
+}
+
+// readVariantOffset reads an offset. One that a 32-bit int cannot hold becomes
+// the largest int, so it fails the bounds checks instead of turning negative.
+func readVariantOffset(b []byte, size int) int {
+	return int(min(uint64(readVariantUint(b, size)), math.MaxInt))
 }
 
 // readVariantUint reads a little-endian unsigned integer of 1 to 4 bytes.
