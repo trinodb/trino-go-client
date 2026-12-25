@@ -981,10 +981,26 @@ An identity provider that needs another way to authenticate the client, like
 HTTP Basic authentication (`client_secret_basic`), can be used through an
 `HTTPClient` from
 [golang.org/x/oauth2](https://pkg.go.dev/golang.org/x/oauth2/clientcredentials),
-which adds the token to every request and renews it when it expires:
+which renews the token when it expires. Its transport adds the token to every
+request, and the driver also downloads [spooled segments](#spooling-protocol)
+through `HTTPClient`, so limit the token to the coordinator:
 
 ```go
 import "golang.org/x/oauth2/clientcredentials"
+
+// coordinatorAuth sends requests for the coordinator through auth, and all
+// others, such as segment downloads from storage, without the token.
+type coordinatorAuth struct {
+	host string
+	auth http.RoundTripper
+}
+
+func (t coordinatorAuth) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "https" && req.URL.Host == t.host {
+		return t.auth.RoundTrip(req)
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
 
 credentials := clientcredentials.Config{
 	ClientID:     "trino-client",
@@ -992,8 +1008,11 @@ credentials := clientcredentials.Config{
 	TokenURL:     "https://idp.example.com/oauth2/token",
 }
 connector, err := trino.NewConnector(&trino.Config{
-	ServerURI:  "https://trino.example.com:8443",
-	HTTPClient: credentials.Client(context.Background()),
+	ServerURI: "https://trino.example.com:8443",
+	HTTPClient: &http.Client{Transport: coordinatorAuth{
+		host: "trino.example.com:8443",
+		auth: credentials.Client(context.Background()).Transport,
+	}},
 })
 ```
 
