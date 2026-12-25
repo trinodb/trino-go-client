@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -427,7 +428,7 @@ func getTokenPoll(ctx context.Context, client *http.Client, uri string) (*tokenP
 			return nil, fmt.Errorf("trino: token server returned Content-Type %q, not application/json", resp.Header.Get("Content-Type"))
 		}
 		var poll tokenPollResponse
-		if err := json.UnmarshalRead(resp.Body, &poll); err != nil {
+		if err := json.UnmarshalRead(io.LimitReader(resp.Body, maxTokenResponseSize), &poll); err != nil {
 			return nil, fmt.Errorf("trino: decoding token server response: %w", err)
 		}
 		return &poll, nil

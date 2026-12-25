@@ -687,6 +687,13 @@ func TestExternalAuthenticationRejectsTokenServerResponses(t *testing.T) {
 			wantErr: "decoding token server response",
 		},
 		{
+			name: "response too large",
+			setup: func(a *fakeExternalAuth, _ string) {
+				a.body = `{"token":"` + strings.Repeat("x", maxTokenResponseSize) + `"}`
+			},
+			wantErr: "decoding token server response",
+		},
+		{
 			name:    "not JSON",
 			setup:   func(a *fakeExternalAuth, _ string) { a.contentType = "text/plain" },
 			wantErr: "not application/json",
