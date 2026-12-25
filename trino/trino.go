@@ -86,6 +86,16 @@ func init() {
 	sql.Register("trino", &Driver{})
 }
 
+// errStillRunning is returned by fetch when it gives up on a running query.
+var errStillRunning = errors.New("trino: query still running")
+
+// cancelGracePeriod is how long Close waits for the end of a running query
+// that sent a page without rows. It is a variable so tests can raise it.
+var cancelGracePeriod = 100 * time.Millisecond
+
+// abandonedCancelTimeout bounds a cancel whose failure Close does not report.
+const abandonedCancelTimeout = 2 * time.Second
+
 var (
 	// DefaultQueryTimeout is the default timeout for queries executed without a context.
 	DefaultQueryTimeout = 10 * time.Hour
@@ -2690,6 +2700,9 @@ type execution struct {
 	// callback of an earlier one.
 	progressUpdater       ProgressUpdater
 	progressUpdaterPeriod queryProgressCallbackPeriod
+	// transactionID is the transaction this execution was given as a named
+	// argument, which the connection does not know about.
+	transactionID string
 }
 
 type segmentToDecode struct {
@@ -2840,7 +2853,7 @@ func (st *driverStmt) ExecContext(ctx context.Context, args []driver.NamedValue)
 	}
 	// consume all results, if there are any
 	for err == nil {
-		err = rows.fetch()
+		err = rows.fetch(false)
 		// Once the result switches to the spooling protocol, its pages are
 		// read by the spooling goroutines; read the rows they produce.
 		if err == nil && ex.usingSpooledProtocol {
@@ -2853,7 +2866,7 @@ func (st *driverStmt) ExecContext(ctx context.Context, args []driver.NamedValue)
 		// stop them before the connection goes back to the pool, or that
 		// page's headers would change the next caller's session.
 		st.stopExecution(ex)
-		rows.cancelAbandonedQuery(err)
+		rows.cancelAbandonedQuery(context.WithoutCancel(ctx), err)
 		st.conn.restoreAuthorization(authorization)
 		return nil, err
 	}
@@ -3026,11 +3039,11 @@ func (st *driverStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 		nextURI:       sr.NextURI,
 		authorization: &authorization,
 	}
-	if err = rows.fetch(); err != nil && err != io.EOF {
+	if err = rows.fetch(false); err != nil && err != io.EOF {
 		// As in ExecContext: stop the query before the connection can be
 		// reused.
 		st.stopExecution(ex)
-		rows.cancelAbandonedQuery(err)
+		rows.cancelAbandonedQuery(context.WithoutCancel(ctx), err)
 		st.conn.restoreAuthorization(authorization)
 		return nil, err
 	}
@@ -3180,6 +3193,10 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*exec
 				query = "EXECUTE IMMEDIATE " + formatStringLiteral(st.query) + " USING " + strings.Join(ss, ", ")
 			}
 		}
+	}
+
+	if id := hs.Get(trinoTransactionHeader); id != noTransactionID {
+		ex.transactionID = id
 	}
 
 	if len(resourceEstimates) > 0 {
@@ -3550,24 +3567,43 @@ func (qr *driverRows) Close() error {
 		return nil
 	}
 	qr.err = io.EOF
+	// A cancel aborts the transaction the query belongs to. This is read
+	// before the pages are, whose headers can end the transaction.
+	inTransaction := qr.stmt.conn.transactionID() != "" || qr.exec.transactionID != ""
 	// The next page is often the last one, as after QueryRow, so read it
-	// before cancelling: a cancel aborts the transaction the query belongs
-	// to, and some servers answer it with an error for a query that has just
-	// finished.
-	ended, err := qr.awaitEnd()
-	if err != nil || ended {
+	// before cancelling: some servers answer a cancel with an error for a
+	// query that has just finished.
+	ended, err := qr.awaitEnd(!inTransaction)
+	// A cancel whose failure is not reported is not worth a long wait either.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(qr.ctx), abandonedCancelTimeout)
+	defer cancel()
+	switch {
+	case errors.Is(err, errStillRunning):
+		// The caller has its rows, so a cancel that fails, as one can for a
+		// query that ends at the same moment, is not reported.
+		_ = qr.cancelQueryOnServer(ctx)
+		return nil
+	case err != nil:
+		// The context ended or the page could not be fetched, so the server
+		// may still be running the query.
+		if !inTransaction {
+			qr.cancelAbandonedQuery(ctx, err)
+		}
 		return err
+	case ended:
+		return nil
 	}
-	return qr.cancelQueryOnServer()
+	return qr.cancelQueryOnServer(context.WithoutCancel(qr.ctx))
 }
 
 // awaitEnd reads the next page of a direct result, or waits briefly for the
 // rows of a spooled one, and reports whether the query has ended since.
-func (qr *driverRows) awaitEnd() (bool, error) {
+// stopWhileRunning is passed to fetch.
+func (qr *driverRows) awaitEnd(stopWhileRunning bool) (bool, error) {
 	if !qr.exec.usingSpooledProtocol {
 		// serverDone is not consulted here: the polling goroutine sets it
 		// before it sends a failure, and fetch must still surface that.
-		if err := qr.fetch(); err != nil && err != io.EOF {
+		if err := qr.fetch(stopWhileRunning); err != nil && err != io.EOF {
 			return false, err
 		}
 		return qr.nextURI == "", nil
@@ -3586,23 +3622,24 @@ func (qr *driverRows) awaitEnd() (bool, error) {
 	return qr.exec.serverDone.Load(), nil
 }
 
-// cancelAbandonedQuery cancels a query that ended with err before its rows
-// reached the caller, so nothing else would close them, and the server would
-// keep running the query until it stops waiting for the client. A query that
+// cancelAbandonedQuery cancels a query that the driver stops reading because
+// of err, after which nothing else would cancel it, and the server would keep
+// running the query until it stops waiting for the client. A query that
 // failed on the server needs no cancel, and one without a nextURI has
 // finished or was already cancelled when fetch closed the rows.
-func (qr *driverRows) cancelAbandonedQuery(err error) {
+func (qr *driverRows) cancelAbandonedQuery(ctx context.Context, err error) {
 	var trinoErr *ErrTrino
 	if qr.nextURI == "" || errors.As(err, &trinoErr) || errors.Is(err, ErrQueryCancelled) {
 		return
 	}
 	// The caller gets err, which ended the query, and not an error of the
 	// cancel, which is best effort.
-	_ = qr.cancelQueryOnServer()
+	_ = qr.cancelQueryOnServer(ctx)
 }
 
-// cancelQueryOnServer asks the coordinator to cancel the query.
-func (qr *driverRows) cancelQueryOnServer() error {
+// cancelQueryOnServer asks the coordinator to cancel the query. A deadline of
+// ctx bounds all the requests it sends together.
+func (qr *driverRows) cancelQueryOnServer(ctx context.Context) error {
 	// The client protocol cancels a query with a DELETE to its nextUri, which
 	// gateways such as Starburst Galaxy route like the other statement
 	// requests. Any nextUri of the query works, also one already fetched by
@@ -3610,13 +3647,13 @@ func (qr *driverRows) cancelQueryOnServer() error {
 	if qr.nextURI == "" {
 		return nil
 	}
-	err := qr.deleteQuery(qr.nextURI)
+	err := qr.deleteQuery(ctx, qr.nextURI)
 	// A nextUri the driver cannot reach, because it is refused for
 	// downgrading https to http, redirected, or failing on the network, is
 	// often why the query is being cancelled. The coordinator also cancels a
 	// query by its id.
 	if err != nil && !answeredByServer(err) {
-		err = qr.deleteQuery(qr.stmt.conn.baseURL + "/v1/query/" + url.PathEscape(qr.queryID))
+		err = qr.deleteQuery(ctx, qr.stmt.conn.baseURL+"/v1/query/"+url.PathEscape(qr.queryID))
 	}
 	return err
 }
@@ -3624,12 +3661,12 @@ func (qr *driverRows) cancelQueryOnServer() error {
 // deleteQuery sends a DELETE that cancels the query to target. The
 // coordinator answers it with 204, and with 404 when the query is already
 // gone.
-func (qr *driverRows) deleteQuery(target string) error {
+func (qr *driverRows) deleteQuery(ctx context.Context, target string) error {
 	hs := make(http.Header)
 	if qr.exec.user != "" {
 		hs.Add(trinoUserHeader, qr.exec.user)
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(qr.ctx), DefaultCancelQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, DefaultCancelQueryTimeout)
 	defer cancel()
 	req, err := qr.stmt.conn.newRequest(ctx, "DELETE", target, nil, hs)
 	if err != nil {
@@ -3684,7 +3721,7 @@ func (qr *driverRows) Columns() []string {
 		return []string{}
 	}
 	if qr.columns == nil {
-		if err := qr.fetch(); err != nil && err != io.EOF {
+		if err := qr.fetch(false); err != nil && err != io.EOF {
 			qr.err = err
 			return []string{}
 		}
@@ -3734,7 +3771,7 @@ func (qr *driverRows) Next(dest []driver.Value) (err error) {
 			qr.err = io.EOF
 			return qr.err
 		}
-		if err := qr.fetch(); err != nil {
+		if err := qr.fetch(false); err != nil {
 			qr.err = err
 			return err
 		}
@@ -4259,9 +4296,13 @@ func (qr *driverRows) sendStreamerError(err error) {
 	}
 }
 
-func (qr *driverRows) fetch() error {
+// fetch reads pages until one has rows or starts a spooled result, or the
+// query ends. With stopWhileRunning it gives up on a query that stays running
+// without rows, and returns errStillRunning.
+func (qr *driverRows) fetch(stopWhileRunning bool) error {
 	var qresp queryResponse
 	var err error
+	var giveUp <-chan time.Time
 	for {
 		select {
 		case qresp = <-qr.exec.queryResponses:
@@ -4317,6 +4358,20 @@ func (qr *driverRows) fetch() error {
 			if len(qr.data) != 0 {
 				return nil
 			}
+			// The next rows may be many long polls away. Only a query known
+			// to be running is given up on: one that is finishing is about to
+			// send its last page, and cancelling a statement with an update
+			// type could undo its write. A query that has just ended may
+			// still report that it is running, so wait a moment for its end.
+			switch {
+			case !stopWhileRunning:
+			case qresp.Stats.State != "RUNNING" || qresp.UpdateType != "":
+				giveUp = nil
+			case giveUp == nil:
+				giveUp = time.After(cancelGracePeriod)
+			}
+		case <-giveUp:
+			return errStillRunning
 		case err = <-qr.exec.errors:
 			if err == nil {
 				// Channel was closed, which means the statement
