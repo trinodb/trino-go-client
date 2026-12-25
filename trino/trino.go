@@ -51,6 +51,7 @@
 package trino
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -1356,6 +1357,10 @@ func (c *Config) TLSConfig() (*tls.Config, error) {
 	if certPath := c.SSLCertPath; certPath != "" {
 		if cert, err = os.ReadFile(certPath); err != nil {
 			return nil, fmt.Errorf("trino: Error loading SSL Cert File: %w", err)
+		}
+		// Without this, an empty file would select the system trust store.
+		if len(bytes.TrimSpace(cert)) == 0 {
+			return nil, fmt.Errorf("trino: SSL Cert File %q is empty", certPath)
 		}
 	}
 

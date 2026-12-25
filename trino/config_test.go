@@ -1094,6 +1094,24 @@ func TestSSLCertPath(t *testing.T) {
 	require.Contains(t, err.Error(), want)
 }
 
+func TestEmptySSLCertPathIsRejected(t *testing.T) {
+	t.Parallel()
+	for name, content := range map[string]string{"empty": "", "blank": "\n"} {
+		for _, mode := range []string{SSLVerificationFull, SSLVerificationCA} {
+			t.Run(name+" "+mode, func(t *testing.T) {
+				t.Parallel()
+				certPath := filepath.Join(t.TempDir(), "certificate.pem")
+				require.NoError(t, os.WriteFile(certPath, []byte(content), 0o600))
+				config := Config{ServerURI: "https://localhost:9", SSLCertPath: certPath, SSLVerification: mode}
+
+				_, err := config.TLSConfig()
+
+				assert.EqualError(t, err, fmt.Sprintf("trino: SSL Cert File %q is empty", certPath))
+			})
+		}
+	}
+}
+
 func TestSSLCertTrustsServer(t *testing.T) {
 	t.Parallel()
 	fc := newFakeTLSCoordinator(t)
