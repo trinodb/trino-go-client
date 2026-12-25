@@ -30,7 +30,8 @@ const (
 	tokenExpiryMargin = 30 * time.Second
 	// maxTokenLifetime keeps a huge expires_in from overflowing time.Duration.
 	maxTokenLifetime = 100 * 365 * 24 * time.Hour
-	// maxTokenResponseSize bounds what is read from the token endpoint.
+	// maxTokenResponseSize bounds what is read from the token endpoint, and
+	// from the token server of external authentication.
 	maxTokenResponseSize = 1 << 20
 )
 
