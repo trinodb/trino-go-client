@@ -1376,16 +1376,7 @@ func TestSpoolingNamedArgumentsAreValidated(t *testing.T) {
 // query's deadline.
 func TestSpoolingProtocolSegmentDownloadHonorsDeadline(t *testing.T) {
 	t.Parallel()
-	fc := newFakeCoordinator(t)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	fc.handleSegment("slow", func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	})
-	fc.respond(statementPage(), spooledPage("json", spooledSegment("slow", map[string]any{"rowOffset": 0, "segmentSize": 17})), emptyPage())
+	fc := newStalledStorageCoordinator(t)
 	db := fc.open(t, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
@@ -1396,6 +1387,93 @@ func TestSpoolingProtocolSegmentDownloadHonorsDeadline(t *testing.T) {
 	collectInts(t, rows)
 	assert.ErrorIs(t, rows.Err(), context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 3*time.Second, "reading rows must stop at the context deadline")
+}
+
+// The query_timeout also bounds the downloads, which can still be running
+// after the server has sent the last page.
+func TestSpoolingProtocolSegmentDownloadHonorsQueryTimeout(t *testing.T) {
+	t.Parallel()
+	fc := newStalledStorageCoordinator(t)
+	db := fc.open(t, "?query_timeout=300ms")
+	// Ends the test when the timeout does not.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer time.AfterFunc(5*time.Second, cancel).Stop()
+
+	rows, err := db.QueryContext(ctx, "SELECT 1")
+	require.NoError(t, err)
+	collectInts(t, rows)
+	assert.ErrorIs(t, rows.Err(), context.DeadlineExceeded)
+}
+
+// The timeout stops the workers, which drop the segments they hold. Rows that
+// are read later must not end as if they were complete.
+func TestSpooledRowsReadAfterTheQueryTimeoutReportIt(t *testing.T) {
+	t.Parallel()
+	// Without the check, the error depends on which channel select picks.
+	for i := range 20 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			fc := newFakeCoordinator(t)
+			segments := make([]map[string]any, 8)
+			for offset := range segments {
+				segments[offset] = inlineRows(t, offset, offset)
+			}
+			fc.respond(statementPage(), spooledPage("json", segments...), finalPage())
+			db := fc.open(t, "?query_timeout=500ms")
+
+			rows, err := db.Query("SELECT 1")
+			require.NoError(t, err)
+			defer rows.Close()
+			rows.Next()
+			time.Sleep(700 * time.Millisecond)
+			for rows.Next() {
+				// Gives the workers time to stop before the next batch.
+				time.Sleep(time.Millisecond)
+			}
+
+			require.ErrorIs(t, rows.Err(), context.DeadlineExceeded)
+		})
+	}
+}
+
+// Rows of a closed statement have ended; they do not report that closing it
+// ended the context of the query.
+func TestSpooledRowsEndWhenTheStatementIsClosed(t *testing.T) {
+	t.Parallel()
+	// Without the check, the error depends on which channel select picks.
+	for range 20 {
+		fc := newFakeCoordinator(t)
+		fc.respond(statementPage(), spooledPage("json", inlineRows(t, 0, 1)), finalPage())
+		conn, err := (&Driver{}).Open(fc.url())
+		require.NoError(t, err)
+		stmt, err := conn.(driver.ConnPrepareContext).PrepareContext(t.Context(), "SELECT 1")
+		require.NoError(t, err)
+		rows, err := stmt.(driver.StmtQueryContext).QueryContext(t.Context(), nil)
+		require.NoError(t, err)
+
+		require.NoError(t, stmt.Close())
+
+		require.ErrorIs(t, rows.Next(make([]driver.Value, 1)), io.EOF)
+		require.NoError(t, rows.Close())
+		require.NoError(t, conn.Close())
+	}
+}
+
+// newStalledStorageCoordinator serves a query whose only segment never
+// arrives.
+func newStalledStorageCoordinator(t *testing.T) *fakeCoordinator {
+	fc := newFakeCoordinator(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	fc.handleSegment("slow", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	fc.respond(statementPage(), spooledPage("json", spooledSegment("slow", map[string]any{"rowOffset": 0, "segmentSize": 17})), emptyPage())
+	return fc
 }
 
 func inlineRows(t testing.TB, rowOffset int, values ...int) map[string]any {

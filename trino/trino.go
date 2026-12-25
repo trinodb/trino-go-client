@@ -2669,8 +2669,11 @@ type execution struct {
 	heartbeatNextURICh            chan string
 	cancelHeartbeat               context.CancelFunc
 	waitHeartbeat                 sync.WaitGroup
-	// cancelQuery ends the context of the running query, which aborts a
-	// nextUri request still in flight.
+	// ctx is the context of the running query. It ends when the query's
+	// timeout passes, the caller's context ends or cancelQuery is called.
+	ctx context.Context
+	// cancelQuery ends ctx, which aborts a nextUri request or a segment
+	// download still in flight.
 	cancelQuery context.CancelFunc
 	// stopped is set once stop has run.
 	stopped bool
@@ -3234,6 +3237,7 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*exec
 		ex.warnings.add(sr.Warnings)
 	}
 
+	ex.ctx = ctx
 	ex.cancelQuery = cancel
 	if st.executions == nil {
 		st.executions = make(map[*execution]struct{})
@@ -3286,7 +3290,6 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*exec
 	}()
 	go func() {
 		defer close(ex.queryResponses)
-		defer cancel()
 		for {
 			select {
 			case resp := <-ex.httpResponses:
@@ -3670,10 +3673,10 @@ func (qr *driverRows) drainSpooledRows() error {
 			qr.exec.cancelDecodersWorkers()
 			qr.exec.cancelDownloadWorkers()
 			return err
-		case <-qr.ctx.Done():
+		case <-qr.exec.ctx.Done():
 			qr.exec.cancelDecodersWorkers()
 			qr.exec.cancelDownloadWorkers()
-			return qr.ctx.Err()
+			return qr.exec.ctx.Err()
 		}
 	}
 }
@@ -3739,6 +3742,11 @@ func (qr *driverRows) Next(dest []driver.Value) (err error) {
 			return err
 		}
 	} else if qr.exec.usingSpooledProtocol && (qr.rowindex >= len(qr.data) || qr.data == nil) {
+		// Closing the statement ends exec.ctx too, which is not an error.
+		if qr.exec.stopped {
+			qr.err = io.EOF
+			return qr.err
+		}
 		var ok bool
 		select {
 		// The spoolingRowsChannel is initialized in startSpoolingProtocolWorkers,
@@ -3747,16 +3755,21 @@ func (qr *driverRows) Next(dest []driver.Value) (err error) {
 		// At that point, usingSpooledProtocol is set to true and the channel is created.
 		case qr.data, ok = <-qr.exec.spoolingRowsChannel:
 			if !ok {
-				qr.err = io.EOF
+				// The workers drop the segments they hold when exec.ctx
+				// ends, so the rows may be incomplete.
+				qr.err = qr.exec.ctx.Err()
+				if qr.err == nil {
+					qr.err = io.EOF
+				}
 				return qr.err
 			}
 
 			qr.rowindex = 0
 
-		case <-qr.ctx.Done():
+		case <-qr.exec.ctx.Done():
 			qr.exec.cancelDecodersWorkers()
 			qr.exec.cancelDownloadWorkers()
-			qr.err = qr.ctx.Err()
+			qr.err = qr.exec.ctx.Err()
 			return qr.err
 		case err := <-qr.exec.errors:
 			if err == nil {
@@ -4176,7 +4189,9 @@ func (qr *driverRows) startOrderedSegmentStreamer() {
 			select {
 			case segment, ok := <-qr.exec.decodedSegments:
 				if !ok {
-					if len(buffer) > 0 {
+					// Segments are also missing after exec.ctx has ended,
+					// which Next reports itself.
+					if len(buffer) > 0 && qr.exec.ctx.Err() == nil {
 						qr.sendStreamerError(fmt.Errorf("spooled segments missing: expected rowOffset %d, %d segments not delivered", nextExpectedOffset, len(buffer)))
 					}
 					return
@@ -4297,7 +4312,7 @@ func (qr *driverRows) fetch() error {
 				if err != nil {
 					return err
 				}
-				qr.exec.startSpoolingProtocolWorkers(qr.ctx, qr.rowsDecoder())
+				qr.exec.startSpoolingProtocolWorkers(qr.exec.ctx, qr.rowsDecoder())
 				qr.exec.sendHeartbeatURI(qresp.NextURI)
 				qr.startOrderedSegmentStreamer()
 
@@ -4714,11 +4729,11 @@ func (qr *driverRows) queueSpoolingSegments(spooled spooledData) bool {
 		}:
 		case <-qr.exec.doneCh:
 			return false
-		case <-qr.ctx.Done():
+		case <-qr.exec.ctx.Done():
 			// The caller may still be reading the rows queued so far, which
 			// end like a complete result once the workers are shut down.
 			select {
-			case qr.exec.errors <- qr.ctx.Err():
+			case qr.exec.errors <- qr.exec.ctx.Err():
 			case <-qr.exec.doneCh:
 			}
 			return false
