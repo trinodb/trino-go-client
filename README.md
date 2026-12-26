@@ -962,8 +962,9 @@ every request until 30 seconds before the `expires_in` the token endpoint
 returned, or 5 minutes when it returned none; the next request then gets a new
 token. A token the coordinator rejects is replaced once per request.
 
-The client secret is never sent to the coordinator, and only to an `https://`
-token endpoint, which does not follow redirects. Set
+The client secret is only sent to an `https://` token endpoint, without
+following redirects. By default this is the endpoint the coordinator
+advertises, which can be on the coordinator itself. Set
 [`oauth2TokenEndpoint`](#oauth2tokenendpoint) to send it only to an endpoint
 you trust: the driver then rejects a different endpoint the coordinator
 advertises, so a compromised coordinator cannot collect the secret. It also
