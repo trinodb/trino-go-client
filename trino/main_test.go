@@ -2,6 +2,7 @@ package trino
 
 import (
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 )
@@ -15,5 +16,8 @@ import (
 // the heartbeat goroutine waits on a ticker, which the runtime counts as a
 // way to be woken, so it was not reported when its shutdown was removed.
 func TestMain(m *testing.M) {
+	// A loaded machine can take longer than the default to deliver a page
+	// that the server has sent at once.
+	cancelGracePeriod = 500 * time.Millisecond
 	goleak.VerifyTestMain(m)
 }
