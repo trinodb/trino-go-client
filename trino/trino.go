@@ -233,6 +233,18 @@ const (
 // segment download; each further retry waits phi times longer.
 var segmentDownloadInitialDelay = 200 * time.Millisecond
 
+// maxIdleConnsPerHost is how many idle HTTP/1.1 connections per host a
+// transport of the driver keeps. Go's default of 2 makes concurrent queries
+// and segment downloads dial again for nearly every burst. 64 still leaves
+// room for a storage host within the 100 of http.DefaultTransport's
+// MaxIdleConns.
+const maxIdleConnsPerHost = 64
+
+// idempotencyKeyHeader, set to nil, is not sent but lets net/http repeat a POST
+// or DELETE when a reused connection breaks before the response starts, as it
+// does for a GET.
+const idempotencyKeyHeader = "Idempotency-Key"
+
 // sessionStateHeaders are the request headers that USE, SET PATH, SET SESSION
 // and PREPARE change on a connection. ResetSession restores them to the values
 // the connection was opened with.
@@ -2195,9 +2207,14 @@ func (c *Config) proxyURL() *url.URL {
 }
 
 // newDefaultTransport copies http.DefaultTransport, so a transport the driver
-// configures keeps its proxy from the environment, timeouts and HTTP/2.
+// configures keeps its proxy from the environment, timeouts and HTTP/2. A
+// per-host idle limit the application set stays.
 func newDefaultTransport() *http.Transport {
-	return http.DefaultTransport.(*http.Transport).Clone()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if transport.MaxIdleConnsPerHost == 0 {
+		transport.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	}
+	return transport
 }
 
 // withoutRedirects returns a copy of client that hands redirects back to the
@@ -3216,6 +3233,9 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*exec
 		return nil, nil, st.conn.unsentRequestError(err)
 	}
 	req.Header.Set(contentTypeHeader, statementMediaType)
+	// Trino only registers the statement here and starts it with the first
+	// request to nextUri, so a repeated POST does not run it twice.
+	req.Header[idempotencyKeyHeader] = nil
 
 	resp, err := st.conn.roundTrip(ctx, req)
 	if err != nil {
@@ -3635,6 +3655,7 @@ func (qr *driverRows) deleteQuery(target string) error {
 	if err != nil {
 		return err
 	}
+	req.Header[idempotencyKeyHeader] = nil
 	resp, err := qr.stmt.conn.roundTrip(ctx, req)
 	if err != nil {
 		var qferr *ErrQueryFailed

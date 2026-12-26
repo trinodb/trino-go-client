@@ -1666,6 +1666,23 @@ rows, err := db.Query(
 
 ## Networking
 
+### Connection reuse
+
+With [TLS](#sslcertpath--sslcert) or [proxy](#httpproxy--socksproxy)
+parameters, the connections of one `sql.DB` share an HTTP transport that keeps
+up to 64 idle HTTP/1.1 connections per host, or as many as
+`http.DefaultTransport` does if your application set its
+`MaxIdleConnsPerHost`.
+
+Without these parameters, the driver uses `http.DefaultTransport`, which keeps
+only 2 by default. An application that runs many queries at once over HTTP/1.1
+can raise the limit before it opens the first connection. This applies to
+everything in the application that uses `http.DefaultTransport`:
+
+```go
+http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost = 64
+```
+
 ### Custom HTTP client
 
 Beyond the [TLS](#sslcertpath--sslcert) and [proxy](#httpproxy--socksproxy)
