@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // NullSlice represents an ARRAY value that may be null. Each element is
@@ -389,6 +391,16 @@ type rowStructFields struct {
 	structType reflect.Type
 	keys       []string
 	indexes    []int
+	// The maps spare lookup a walk of keys for every ROW field. exact holds
+	// struct field indexes, folded is keyed by foldName.
+	exact  map[string]int
+	folded map[string]foldedKeys
+}
+
+// foldedKeys holds the positions in keys of the first two keys that differ at
+// most in case. second is -1 if there is one, so the name is unambiguous.
+type foldedKeys struct {
+	first, second int
 }
 
 var rowStructFieldsCache sync.Map
@@ -400,7 +412,11 @@ func rowStructFieldsOf(structType reflect.Type) (*rowStructFields, error) {
 	if structType.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("NullRow type parameter must be a struct, got %s", structType)
 	}
-	fields := &rowStructFields{structType: structType}
+	fields := &rowStructFields{
+		structType: structType,
+		exact:      make(map[string]int, structType.NumField()),
+		folded:     make(map[string]foldedKeys, structType.NumField()),
+	}
 	for i := range structType.NumField() {
 		field := structType.Field(i)
 		if !field.IsExported() {
@@ -413,6 +429,16 @@ func rowStructFieldsOf(structType reflect.Type) (*rowStructFields, error) {
 			}
 			key = tag
 		}
+		if _, ok := fields.exact[key]; !ok {
+			fields.exact[key] = i
+		}
+		folded := foldName(key)
+		if match, ok := fields.folded[folded]; !ok {
+			fields.folded[folded] = foldedKeys{first: len(fields.keys), second: -1}
+		} else if match.second == -1 {
+			match.second = len(fields.keys)
+			fields.folded[folded] = match
+		}
 		fields.keys = append(fields.keys, key)
 		fields.indexes = append(fields.indexes, i)
 	}
@@ -421,25 +447,46 @@ func rowStructFieldsOf(structType reflect.Type) (*rowStructFields, error) {
 }
 
 func (f *rowStructFields) lookup(name string) (int, error) {
-	for i, key := range f.keys {
-		if key == name {
-			return f.indexes[i], nil
-		}
+	// With one key there is no match to prefer and no ambiguity, and comparing
+	// it is cheaper than the two map lookups.
+	if len(f.keys) == 1 && strings.EqualFold(f.keys[0], name) {
+		return f.indexes[0], nil
 	}
-	found := -1
-	for i, key := range f.keys {
-		if !strings.EqualFold(key, name) {
-			continue
-		}
-		if found != -1 {
-			return 0, fmt.Errorf("row field %q matches both %s and %s ignoring case", name, f.fieldName(found), f.fieldName(i))
-		}
-		found = i
+	if index, ok := f.exact[name]; ok {
+		return index, nil
 	}
-	if found == -1 {
+	match, ok := f.folded[foldName(name)]
+	if !ok {
 		return 0, fmt.Errorf("row field %q has no matching field in %s", name, f.structType)
 	}
-	return f.indexes[found], nil
+	if match.second != -1 {
+		return 0, fmt.Errorf("row field %q matches both %s and %s ignoring case", name, f.fieldName(match.first), f.fieldName(match.second))
+	}
+	return f.indexes[match.first], nil
+}
+
+// foldName returns the same string for exactly those names that
+// strings.EqualFold reports equal, which strings.ToLower does not.
+func foldName(name string) string {
+	// Server names are mostly lower case ASCII, which is already folded, and
+	// mapping them rune by rune would cost narrow rows more than a walk of keys.
+	for i := range len(name) {
+		if c := name[i]; c >= utf8.RuneSelf || 'A' <= c && c <= 'Z' {
+			return strings.Map(foldRune, name)
+		}
+	}
+	return name
+}
+
+func foldRune(r rune) rune {
+	smallest := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		smallest = min(smallest, next)
+	}
+	if 'A' <= smallest && smallest <= 'Z' {
+		smallest += 'a' - 'A'
+	}
+	return smallest
 }
 
 func (f *rowStructFields) fieldName(i int) string {

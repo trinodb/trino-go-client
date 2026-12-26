@@ -3,10 +3,15 @@ package trino
 import (
 	"database/sql"
 	"encoding/json/v2"
+	"fmt"
 	"math"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -523,4 +528,75 @@ func typeArg(signature typeSignature) typeArgument {
 		panic(err)
 	}
 	return typeArgument{Kind: KIND_TYPE, Value: value}
+}
+
+// linearLookup is the plain walk of the keys that lookup must agree with.
+func linearLookup(f *rowStructFields, name string) (int, error) {
+	for i, key := range f.keys {
+		if key == name {
+			return f.indexes[i], nil
+		}
+	}
+	found := -1
+	for i, key := range f.keys {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		if found != -1 {
+			return 0, fmt.Errorf("row field %q matches both %s and %s ignoring case", name, f.fieldName(found), f.fieldName(i))
+		}
+		found = i
+	}
+	if found == -1 {
+		return 0, fmt.Errorf("row field %q has no matching field in %s", name, f.structType)
+	}
+	return f.indexes[found], nil
+}
+
+func TestRowStructFieldsLookupAgreesWithLinearSearch(t *testing.T) {
+	keys := []string{
+		"plain", "MixedCase", "ab", "AB", "aB", "dup", "dup", "Twice", "twice", "Twice",
+		"k", "\u212a2", "s2", "\u017f3", "\u03c3", "\u0130", "i", "\u00df", "\u01c5", "\ufffd", "\xfe4", "",
+	}
+	names := []string{
+		"untagged", "UNTAGGED", "Untagged", "unknown", "PLAIN", "mixedcase", "Ab", "DUP", "TWICE",
+		"K", "\u212a", "k2", "K2", "S2", "\u017f2", "s3", "S3", "\u03a3", "\u03c2", "I", "\u0131", "SS", "\u1e9e",
+		"\u01c4", "\u01c6", "\xff", "\xff4", "\ufffd4", "ab\x00",
+	}
+	names = append(names, keys...)
+	// Every rune that has another case, plus the single byte ones.
+	for r := range rune(utf8.MaxRune + 1) {
+		if r < utf8.RuneSelf || unicode.SimpleFold(r) != r || unicode.ToLower(r) != r {
+			names = append(names, string(r), string(r)+"2")
+		}
+	}
+
+	// Single keys on their own, which lookup compares without the maps, and
+	// all of them in one struct after an untagged field.
+	keySets := [][]string{keys}
+	for _, key := range keys {
+		keySets = append(keySets, []string{key})
+	}
+	for i, keys := range keySets {
+		var structFields []reflect.StructField
+		if i == 0 {
+			structFields = append(structFields, reflect.StructField{Name: "Untagged", Type: reflect.TypeFor[int64]()})
+		}
+		for j, key := range keys {
+			structFields = append(structFields, reflect.StructField{
+				Name: fmt.Sprintf("F%d", j),
+				Type: reflect.TypeFor[int64](),
+				Tag:  reflect.StructTag("trino:" + strconv.Quote(key)),
+			})
+		}
+		fields, err := rowStructFieldsOf(reflect.StructOf(structFields))
+		require.NoError(t, err)
+
+		for _, name := range names {
+			wantIndex, wantErr := linearLookup(fields, name)
+			index, err := fields.lookup(name)
+			require.Equalf(t, wantIndex, index, "keys %q, name %q", keys, name)
+			require.Equalf(t, wantErr, err, "keys %q, name %q", keys, name)
+		}
+	}
 }

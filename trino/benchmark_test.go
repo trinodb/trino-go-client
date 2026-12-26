@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +122,37 @@ func BenchmarkSegmentDecoding(b *testing.B) {
 		rows, err := decodeSegment(segment, "json", metadata, decoder)
 		require.NoError(b, err)
 		require.Len(b, rows, benchmarkSegmentRows)
+	}
+}
+
+// BenchmarkRowFieldLookup measures finding the struct fields for all fields of
+// one ROW, the part of NullRow.Scan that depends on the width of the struct.
+func BenchmarkRowFieldLookup(b *testing.B) {
+	for _, tagged := range []bool{true, false} {
+		for _, width := range []int{1, 5, 20, 100, 500} {
+			b.Run(fmt.Sprintf("tagged=%t/fields=%d", tagged, width), func(b *testing.B) {
+				names := make([]string, width)
+				structFields := make([]reflect.StructField, width)
+				for i := range width {
+					names[i] = fmt.Sprintf("field_%d", i)
+					structFields[i] = reflect.StructField{Name: fmt.Sprintf("Field_%d", i), Type: reflect.TypeFor[int64]()}
+					if tagged {
+						structFields[i].Tag = reflect.StructTag(fmt.Sprintf("trino:%q", names[i]))
+					}
+				}
+				fields, err := rowStructFieldsOf(reflect.StructOf(structFields))
+				require.NoError(b, err)
+
+				b.ReportAllocs()
+				for b.Loop() {
+					for i, name := range names {
+						if index, err := fields.lookup(name); err != nil || index != i {
+							b.Fatalf("lookup(%q) = %d, %v", name, index, err)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
