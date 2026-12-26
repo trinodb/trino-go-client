@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -430,6 +431,119 @@ func TestConnectorLeavesApplicationTransportsOpen(t *testing.T) {
 			require.NoError(t, db.Close())
 
 			assert.Zero(t, transport.closes.Load(), "the application owns its transport")
+		})
+	}
+}
+
+func TestConcurrentQueriesReuseSockets(t *testing.T) {
+	t.Parallel()
+	const queries, waves = 16, 3
+	fc, sockets := newSocketCountingTLSCoordinator(t)
+	// Holds every statement until the whole wave has arrived, so each wave
+	// needs a socket per query.
+	var mu sync.Mutex
+	arrived, release := 0, make(chan struct{})
+	fc.onRequest(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPost {
+			return false
+		}
+		mu.Lock()
+		wave := release
+		if arrived++; arrived == queries {
+			close(release)
+			arrived, release = 0, make(chan struct{})
+		}
+		mu.Unlock()
+		select {
+		case <-wave:
+		case <-r.Context().Done():
+		}
+		return false
+	})
+	// The fake sets nextUri on the response, so concurrent queries each need
+	// their own.
+	statement := page{response: func(string) any { return &stmtResponse{ID: fakeQueryID} }}
+	fc.respond(statement, resultPage([][]any{{1}}))
+	db := fc.openTLS(t, "")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for range waves {
+		var wg sync.WaitGroup
+		for range queries {
+			wg.Go(func() {
+				var v int
+				assert.NoError(t, db.QueryRowContext(ctx, "SELECT 1").Scan(&v))
+			})
+		}
+		wg.Wait()
+	}
+
+	// The slack covers a dial that races a socket being returned.
+	assert.LessOrEqual(t, sockets.accepted.Load(), int32(queries+queries/4),
+		"later waves must reuse the sockets of the first")
+}
+
+// Not parallel: it replaces http.DefaultTransport.
+func TestIdleConnectionLimitOfTheApplicationIsKept(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	tuned := original.(*http.Transport).Clone()
+	tuned.MaxIdleConnsPerHost = 3
+	http.DefaultTransport = tuned
+
+	connector, err := NewConnector(&Config{ServerURI: "https://localhost:8443", SSLVerification: SSLVerificationNone})
+	require.NoError(t, err)
+	conn, err := connector.Connect(t.Context())
+	require.NoError(t, err)
+
+	transport, ok := conn.(*Conn).httpClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.Equal(t, 3, transport.MaxIdleConnsPerHost)
+}
+
+// A server can close an idle connection just as the driver sends the next
+// request on it.
+func TestRequestsAreRepeatedWhenAnIdleConnectionCloses(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			fc := newFakeTLSCoordinator(t)
+			db := fc.openTLS(t, "")
+			querySelectOne(t, fc, db)
+
+			var received atomic.Int32
+			fc.onRequest(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != method {
+					return false
+				}
+				assert.NotContains(t, r.Header, idempotencyKeyHeader)
+				if received.Add(1) > 1 {
+					return false
+				}
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if assert.NoError(t, err) {
+					conn.Close()
+				}
+				return true
+			})
+			if method == http.MethodPost {
+				querySelectOne(t, fc, db)
+			} else {
+				// Enough pages that the query still runs when the rows close.
+				pages := []page{statementPage()}
+				for range 10 {
+					pages = append(pages, resultPage([][]any{{1}}))
+				}
+				fc.respond(pages...)
+				rows, err := db.Query("SELECT 1")
+				require.NoError(t, err)
+				require.True(t, rows.Next())
+				require.NoError(t, rows.Close())
+			}
+
+			assert.EqualValues(t, 2, received.Load())
 		})
 	}
 }
