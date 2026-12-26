@@ -226,6 +226,28 @@ func TestDecodeVariantRejectsMalformedValues(t *testing.T) {
 		{name: "truncated int64", encoded: encodedVariant([]byte{1, 0, 0}, []byte{6 << 2, 1, 2}), wantErr: "variant value is truncated"},
 		{name: "truncated string length", encoded: encodedVariant([]byte{1, 0, 0}, []byte{16 << 2, 1}), wantErr: "variant value is truncated"},
 		{name: "truncated string", encoded: encodedVariant([]byte{1, 0, 0}, []byte{16 << 2, 5, 0, 0, 0, 'a'}), wantErr: "variant value is truncated"},
+		// These lengths, offsets and IDs do not fit in a 32-bit int.
+		{name: "string length above int32", encoded: encodedVariant([]byte{1, 0, 0}, []byte{16 << 2, 0, 0, 0, 0x80}), wantErr: "variant value is truncated"},
+		{
+			name:    "binary length above int32 in an array",
+			encoded: encodedVariant([]byte{1, 0, 0}, []byte{3, 1, 0, 5, 15 << 2, 0xff, 0xff, 0xff, 0xff}),
+			wantErr: "variant value is truncated",
+		},
+		{
+			name:    "array end offset above int32",
+			encoded: encodedVariant([]byte{1, 0, 0}, []byte{0b11<<2 | 3, 1, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0}),
+			wantErr: "variant value is truncated",
+		},
+		{
+			name:    "object field ID above int32",
+			encoded: encodedVariant([]byte{1, 0, 0}, []byte{0b11<<4 | 2, 1, 0xff, 0xff, 0xff, 0xff, 0, 1, 0}),
+			wantErr: "variant field ID 4294967295 is not in the metadata dictionary of 0 keys",
+		},
+		{
+			name:    "metadata offset near the int32 limit",
+			encoded: encodedVariant([]byte{0b11<<6 | 1, 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f, 'a'}, []byte{0}),
+			wantErr: "variant metadata has an invalid offset for key 1",
+		},
 		{name: "trailing bytes", encoded: encodedVariant([]byte{1, 0, 0}, []byte{0, 0}), wantErr: "variant value has 2 bytes but encodes 1"},
 		{name: "array count too large", encoded: encodedVariant([]byte{1, 0, 0}, []byte{3, 200, 0}), wantErr: "variant value is truncated"},
 		{

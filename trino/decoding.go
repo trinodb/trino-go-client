@@ -84,11 +84,11 @@ func (d *rowsDecoder) decodeRows(data []byte, expectedRows int) ([]queryData, er
 // takes at least one byte of data, so a row count that data cannot hold is
 // not trusted with an allocation of its size.
 func (d *rowsDecoder) valuesOfRows(expectedRows int, dataSize int) []driver.Value {
-	values := expectedRows * len(d.decoders)
-	if expectedRows <= 0 || values > dataSize {
+	// The product can overflow a 32-bit int.
+	if expectedRows <= 0 || int64(expectedRows)*int64(len(d.decoders)) > int64(dataSize) {
 		return nil
 	}
-	return make([]driver.Value, values)
+	return make([]driver.Value, expectedRows*len(d.decoders))
 }
 
 // decodeRow decodes the values of a row into row, which has one element per

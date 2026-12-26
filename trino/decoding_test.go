@@ -134,6 +134,13 @@ func TestRowsDecoderToleratesAWrongRowCount(t *testing.T) {
 	}
 }
 
+// The number of values, 2,516,582,400, does not fit in a 32-bit int.
+func TestValuesOfRowsIgnoresACountTheDataCannotHold(t *testing.T) {
+	t.Parallel()
+	decoder := &rowsDecoder{decoders: make([]valueDecoder, 600)}
+	assert.Nil(t, decoder.valuesOfRows(4<<20, 8<<20))
+}
+
 // TestParseTimeReadsSignedYears parses dates and timestamps with years
 // outside 0000-9999, which Trino writes with a sign that must not be taken
 // for an offset.
