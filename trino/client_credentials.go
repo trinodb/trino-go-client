@@ -81,9 +81,9 @@ func parseConfiguredTokenEndpoint(value string) (*url.URL, error) {
 
 // clientCredentialsAuthenticator obtains tokens with the OAuth2 client
 // credentials grant for the connections of one Connector. The client secret
-// is only sent to an https token endpoint, never to the coordinator, and,
-// when OAuth2TokenEndpoint is set, never to another endpoint, so a
-// coordinator cannot redirect it to a host it controls.
+// is only sent to an https token endpoint. The coordinator advertises it,
+// unless OAuth2TokenEndpoint is set: then the secret is never sent to another
+// endpoint, so a coordinator cannot redirect it to a host it controls.
 type clientCredentialsAuthenticator struct {
 	clientID           string
 	clientSecret       string
